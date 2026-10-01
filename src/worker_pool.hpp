@@ -179,7 +179,8 @@ private:
     // regardless of path, and the eventual publish coroutine releases exactly one reservation's
     // worth of bytes at completion via its own captured `reserved_bytes` - a second
     // try_reserve_publish_capacity() call here would double-reserve and leak on release.
-    void adjust_reserved_publish_bytes(std::size_t old_estimate, std::size_t new_estimate);
+    // Returns false (leaving the reservation unchanged) if growing it would exceed the byte cap.
+    [[nodiscard]] bool adjust_reserved_publish_bytes(std::size_t old_estimate, std::size_t new_estimate);
 
     // Releases an already-made reservation with no corresponding publish task ever spawned - the
     // count-path "kept but the real match then found nothing after all" edge. Required, not

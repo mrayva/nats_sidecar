@@ -589,7 +589,8 @@ private:
 class pstree_matching_engine : public matching_engine {
 public:
     explicit pstree_matching_engine(std::vector<attribute_def> attributes)
-        : m_parsing_tree(build_betree_for_pstree_parsing(attributes, m_unused_indices)),
+        : m_attributes(attributes),
+          m_parsing_tree(build_betree_for_pstree_parsing(attributes, m_unused_indices)),
           m_pstd(build_pstree_schema(attributes)),
           m_decimalScales(make_decimal_scales(attributes)) {}
 
@@ -655,6 +656,18 @@ public:
             throw matching_engine_error(e.what());
         }
 
+        // Bound the parsed-sub retention (see the destructor's comment for why a sub can't be
+        // freed right after parsing): every earlier sub has already been fully converted into
+        // PSTDynamic subscriptions (ast_to_pstree_dnf copies values out), so once enough have
+        // piled up - churn, or failed inserts - swap in a fresh parsing tree and free them all.
+        // The old tree is destroyed first (assignment), and its destruction never touches sub
+        // memory, so freeing afterwards is the same ordering the destructor already relies on.
+        if (m_parsed_subs.size() >= kParsedSubRebuildThreshold) {
+            m_parsing_tree = build_betree_for_pstree_parsing(m_attributes, m_unused_indices);
+            for (struct betree_sub* old : m_parsed_subs) free_sub(old);
+            m_parsed_subs.clear();
+        }
+
         struct betree_sub* sub =
             betree_make_sub(m_parsing_tree.get(), id, 0, nullptr, translated.c_str());
         if (sub == nullptr) {
@@ -664,7 +677,6 @@ public:
         std::vector<pstree_clause> dnf = ast_to_pstree_dnf(sub->expr, m_decimalScales);
 
         bool useDirectId = (dnf.size() == 1) && ((id & kSyntheticIdBit) == 0);
-        if (!useDirectId) m_hasSyntheticClauses = true;
 
         std::vector<uint64_t> insertedClauseIds;
         try {
@@ -705,7 +717,10 @@ public:
         // once the loop above has FULLY succeeded (never for a rolled-back insert, which already
         // cleaned up via the catch blocks above and never reaches here) - see remove()'s own
         // comment for how this gets consumed.
-        if (!useDirectId) m_sub_to_clauses[id] = std::move(insertedClauseIds);
+        if (!useDirectId) {
+            m_sub_to_clauses[id] = std::move(insertedClauseIds);
+            m_hasSyntheticClauses = true;
+        }
     }
 
     std::unique_ptr<event_sink> make_event() const override {
@@ -860,6 +875,9 @@ public:
                     m_clause_to_sub.erase(clauseId);
                 }
                 m_sub_to_clauses.erase(it);
+                // Re-enable search()'s no-translation fast path once the last synthetic-clause
+                // subscription is gone.
+                m_hasSyntheticClauses = !m_sub_to_clauses.empty();
             } else {
                 // Common case: `id` itself is the one and only clause id (see insert()'s own
                 // comment for when this path is taken) - no lookup needed at all.
@@ -874,12 +892,14 @@ private:
     // Declaration order matters here: members initialize in this order, and m_parsing_tree's
     // own initializer (below) passes m_unused_indices by reference into build_betree() - it
     // must already be constructed (an empty vector, ready to receive .set() calls) by then.
+    std::vector<attribute_def> m_attributes;
     small_attr_map<std::size_t> m_unused_indices;
     be::Tree m_parsing_tree;
     // Every betree_sub* insert() has ever parsed against m_parsing_tree, freed only in this
     // class's own destructor - see both the destructor's and insert()'s own comments for why
     // freeing any earlier is a real, confirmed use-after-free.
     std::vector<struct betree_sub*> m_parsed_subs;
+    static constexpr std::size_t kParsedSubRebuildThreshold = 4096;
     pstree::PSTDynamic m_pstd;
     // Built once from the constructor's own `attributes` (make_decimal_scales) - insert()'s own
     // ast_to_pstree_dnf() call needs this to promote a be-tree-parsed literal into the target
@@ -901,15 +921,14 @@ private:
     // `static thread_local` inside search() itself, see that function's own comment for why
     // (a real, confirmed data race under concurrent worker threads).
     //
-    // True once ANY subscription has ever taken the synthetic-clause-id path in insert() (an
-    // OR'd/multi-clause expression, or a caller id that already happened to have kSyntheticIdBit
-    // set). Deliberately monotonic - set true, never reset to false on delete: search() only
-    // needs "no clause has EVER used the synthetic path" to safely skip its own translate/dedup
-    // loop (see search()'s own comment) - leaving this true after every synthetic-clause
-    // subscription is later deleted just forgoes that fast path unnecessarily, never a
-    // correctness risk. Protected by the same external lock discipline m_clause_to_sub/
-    // m_next_clause_id already rely on (subscription_manager's unique_lock around insert(),
-    // shared_lock around search()) - no separate synchronization needed for a plain bool here.
+    // True iff at least one live subscription currently uses synthetic clause ids (an OR'd/
+    // multi-clause expression, or a caller id that already happened to have kSyntheticIdBit set)
+    // - i.e. iff m_sub_to_clauses is non-empty. search() only needs "no synthetic clause exists
+    // right now" to safely skip its own translate/dedup loop (see search()'s own comment).
+    // Set when such a subscription is fully inserted, cleared in remove() when the last one goes
+    // away. Protected by the same external lock discipline m_clause_to_sub/m_next_clause_id
+    // already rely on (subscription_manager's unique_lock around insert()/remove(), shared_lock
+    // around search()) - no separate synchronization needed for a plain bool here.
     bool m_hasSyntheticClauses = false;
 };
 

@@ -277,6 +277,61 @@ TEST(matching_engine, pstree_partial_dnf_insert_failure_rolls_back_cleanly) {
     EXPECT_FALSE(contains(r2, 1));
 }
 
+namespace {
+std::vector<uint64_t> pstree_match(sidecar::matching_engine& engine, double price) {
+    auto sink = engine.make_event();
+    sink->with_float("trade_price", price);
+    sink->with_integer("trade_volume", 1);
+    sink->with_string("symbol", "AAPL");
+    sink->with_boolean("active", true);
+    return engine.search(*sink);
+}
+} // namespace
+
+// The synthetic-clause translate/dedup fast-path flag must come back OFF once the last OR'd
+// subscription is removed (it used to latch on forever), without ever changing results: an OR'd
+// sub still matches/dedups while it exists, a plain sub matches throughout, and the OR'd sub
+// can be re-added afterwards.
+TEST(matching_engine, pstree_or_subscription_remove_and_readd_keeps_results_correct) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    engine->insert(1, "trade_price > 10.0");
+    engine->insert(2, "trade_price > 50.0 or trade_price > 60.0");
+    auto both = pstree_match(*engine, 100.0);
+    EXPECT_EQ(std::count(both.begin(), both.end(), 2u), 1) << "OR'd sub must dedup to one match";
+    EXPECT_TRUE(contains(both, 1));
+
+    engine->remove(2);
+    auto plain_only = pstree_match(*engine, 100.0);
+    EXPECT_TRUE(contains(plain_only, 1));
+    EXPECT_FALSE(contains(plain_only, 2));
+    EXPECT_EQ(plain_only.size(), 1u);
+
+    engine->insert(2, "trade_price > 50.0 or trade_price > 60.0");
+    auto again = pstree_match(*engine, 100.0);
+    EXPECT_EQ(std::count(again.begin(), again.end(), 2u), 1);
+    EXPECT_TRUE(contains(again, 1));
+}
+
+// Heavy subscribe/unsubscribe churn crosses the parsed-subscription retention threshold several
+// times (the parsing tree is rebuilt and old parsed subs freed); results must stay correct
+// across every rebuild, including for subscriptions inserted before one.
+TEST(matching_engine, pstree_churn_across_parse_tree_rebuilds_stays_correct) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    engine->insert(1, "trade_price > 10.0");
+    for (uint64_t i = 0; i < 10000; ++i) {
+        uint64_t id = 100 + i;
+        engine->insert(id, "trade_price > 20.0 and symbol = \"AAPL\"");
+        if (i % 1000 == 0) {
+            auto r = pstree_match(*engine, 25.0);
+            EXPECT_TRUE(contains(r, id));
+            EXPECT_TRUE(contains(r, 1));
+        }
+        engine->remove(id);
+    }
+    auto r = pstree_match(*engine, 25.0);
+    EXPECT_EQ(r, std::vector<uint64_t>{1});
+}
+
 TEST(matching_engine, pstree_and_or_not_combinators_and_reuse) {
     // Exercises the OR-into-DNF-clauses path (ast_to_pstree_dnf) end to end, including a
     // negated AND (De Morgan pushdown) and a reused event_sink across two searches - the same

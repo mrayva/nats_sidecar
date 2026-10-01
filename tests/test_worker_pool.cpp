@@ -961,6 +961,37 @@ TEST(worker_pool, adaptive_gate_drop_prevents_publish_and_write) {
            "ever runs, so no publish work should ever reach the connection";
 }
 
+// A batch where NOTHING matches needs no publish capacity at all, so it must not be counted as a
+// backpressure drop even when the pool looks saturated (publish_max_inflight = 0 forces the
+// adaptive peek, and any reservation, to reject). It used to be: the count pass reserved
+// 0 bytes but still needed a task slot, failed, and recorded a drop (leaving a JetStream
+// message unacked for redelivery) where the normal no-match path acks it.
+TEST(worker_pool, adaptive_no_match_under_pressure_is_not_counted_as_dropped) {
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.engine = sidecar::engine_type::pstree;
+    cfg.publish_max_inflight = 0;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(
+        cfg.attributes, cfg.output_prefix, worker_log(), sidecar::engine_type::pstree);
+    subscriptions.subscribe("value > 1000", "client-1");
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    ASSERT_TRUE(pool.enqueue(columnar_payload({5, 42, 100}), /*columnar=*/true));
+
+    ASSERT_TRUE(drive_until(
+        ioc, [&] { return pool.get_stats().processed > 0; }, std::chrono::seconds(2)));
+    pool.stop();
+
+    auto stats = pool.get_stats();
+    EXPECT_EQ(stats.publish_tasks_dropped, 0u)
+        << "a message with no matches must not be recorded as a backpressure drop";
+    EXPECT_EQ(stats.published, 0u);
+    EXPECT_EQ(stats.publish_inflight, 0u);
+}
+
 TEST(worker_pool, adaptive_gate_drop_matched_and_processed_stats_reflect_count_pass) {
     asio::io_context ioc(1);
     auto cfg = worker_config();

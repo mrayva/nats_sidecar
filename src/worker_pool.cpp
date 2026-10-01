@@ -198,14 +198,22 @@ bool worker_pool::try_reserve_publish_capacity(std::size_t estimated_bytes) {
     return true;
 }
 
-void worker_pool::adjust_reserved_publish_bytes(std::size_t old_estimate, std::size_t new_estimate) {
+bool worker_pool::adjust_reserved_publish_bytes(std::size_t old_estimate, std::size_t new_estimate) {
     if (new_estimate > old_estimate) {
-        m_publish_counters->publish_inflight_bytes.fetch_add(
-            new_estimate - old_estimate, std::memory_order_acq_rel);
+        const std::size_t delta = new_estimate - old_estimate;
+        const auto previous = m_publish_counters->publish_inflight_bytes.fetch_add(
+            delta, std::memory_order_acq_rel);
+        if (previous + delta > m_publish_max_inflight_bytes) {
+            // Growing the provisional (count-pass) reservation to the real size would exceed the
+            // byte cap - same check try_reserve_publish_capacity() applies to a fresh reservation.
+            m_publish_counters->publish_inflight_bytes.fetch_sub(delta, std::memory_order_acq_rel);
+            return false;
+        }
     } else if (new_estimate < old_estimate) {
         m_publish_counters->publish_inflight_bytes.fetch_sub(
             old_estimate - new_estimate, std::memory_order_acq_rel);
     }
+    return true;
 }
 
 void worker_pool::release_reserved_publish_capacity(std::size_t estimated_bytes) {
@@ -307,6 +315,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
         }
 
         bool dropped_by_adaptive_gate = false;
+        bool adaptive_no_match = false;
         bool already_reserved = false;
         std::size_t reserved_bytes = 0;
         std::size_t adaptive_matched_row_count = 0;
@@ -340,7 +349,13 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                     *tree_guard, m_schema, m_format, payload_span, m_log);
                 if (count_est) {
                     adaptive_matched_row_count = count_est->matched_row_count;
-                    if (!try_reserve_publish_capacity(count_est->estimated_bytes)) {
+                    if (adaptive_matched_row_count == 0) {
+                        // Nothing matched in any row: there is nothing to publish, so no capacity
+                        // is needed - and it must be acked like the normal no-match path, not
+                        // counted as a backpressure drop (which leaves a JetStream message
+                        // unacked for redelivery).
+                        adaptive_no_match = true;
+                    } else if (!try_reserve_publish_capacity(count_est->estimated_bytes)) {
                         // WIN: the real match (deserialize_and_match_columnar(), matchEvent()'s
                         // own expensive push_back-heavy walk) never ran at all for this message.
                         dropped_by_adaptive_gate = true;
@@ -361,7 +376,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                 // run - one shared malformed-input handler, not duplicated here.
             }
 
-            if (!dropped_by_adaptive_gate && !already_reserved && !row_matches) {
+            if (!dropped_by_adaptive_gate && !adaptive_no_match && !already_reserved && !row_matches) {
                 // Direct path: byte-for-byte today's code, unconditionally reached whenever the
                 // adaptive branch above didn't run or didn't decide anything (not under
                 // pressure, wrong engine, row-mode, or its own count pass came back malformed).
@@ -379,6 +394,13 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                     }
                 }
             }
+        }
+
+        if (adaptive_no_match) {
+            m_processed.fetch_add(1, std::memory_order_relaxed);
+            if (qm.js_msg) spawn_ack(qm.js_sub, std::move(*qm.js_msg));
+            qm.payload.clear();
+            continue;
         }
 
         if (dropped_by_adaptive_gate) {
@@ -465,7 +487,14 @@ void worker_pool::worker_loop(unsigned int worker_id) {
             // independent reservation (see adjust_reserved_publish_bytes()'s own comment for why
             // that would double-reserve/leak). publish_inflight's own task-slot reservation
             // already happened exactly once, above, in try_reserve_publish_capacity().
-            adjust_reserved_publish_bytes(reserved_bytes, estimated_bytes);
+            if (!adjust_reserved_publish_bytes(reserved_bytes, estimated_bytes)) {
+                // The real estimate no longer fits under the byte cap: give back the whole
+                // provisional reservation and treat it exactly like a failed fresh reservation.
+                release_reserved_publish_capacity(reserved_bytes);
+                m_publish_tasks_dropped.fetch_add(1, std::memory_order_relaxed);
+                qm.payload.clear();
+                continue;
+            }
             reserved_bytes = estimated_bytes;
         } else if (!try_reserve_publish_capacity(estimated_bytes)) {
             m_publish_tasks_dropped.fetch_add(1, std::memory_order_relaxed);
