@@ -46,6 +46,15 @@ std::string lease_manager::make_lease_key(uint64_t subscription_id,
     return std::to_string(subscription_id) + "." + client_id;
 }
 
+uint64_t lease_manager::begin_write(const std::string& key) {
+    auto [it, inserted] = m_leases.try_emplace(key);
+    if (inserted) {
+        it->second.expiry = std::chrono::system_clock::now() + std::chrono::seconds(m_ttl_seconds);
+    }
+    it->second.write_seq = ++m_next_write_seq;
+    return it->second.write_seq;
+}
+
 bool lease_manager::parse_lease_key(const std::string& key,
                                     uint64_t& subscription_id,
                                     std::string& client_id) {
@@ -180,6 +189,10 @@ asio::awaitable<bool> lease_manager::persist_lease(
     };
     const std::string value = record.dump();
     const std::string key = make_lease_key(subscription_id, client_id);
+    // Before the put goes out, so a reconcile/delete already awaiting KV for this key sees that
+    // its reply has been overtaken (see m_leases). Tracked even if the put then fails: the next
+    // reconcile pass resolves an untracked-in-KV lease the normal way.
+    begin_write(key);
     auto [revision, status] = co_await m_conn->kv_put(
         m_bucket, key, std::span<const char>(value.data(), value.size()),
         std::chrono::seconds(5));
@@ -193,16 +206,26 @@ asio::awaitable<bool> lease_manager::persist_lease(
         co_return false;
     }
     m_log->debug("lease_manager: persisted lease '{}' at revision {}", key, revision);
-    m_expirations[key] = std::chrono::system_clock::now() +
-                         std::chrono::seconds(m_ttl_seconds);
+    // operator[]: a delete_lease() that completed during the put may have dropped the entry -
+    // the put still landed after it, so the lease is live and tracked again.
+    m_leases[key].expiry = std::chrono::system_clock::now() + std::chrono::seconds(m_ttl_seconds);
     co_return true;
 }
 
-asio::awaitable<bool> lease_manager::delete_lease(
+asio::awaitable<lease_delete_result> lease_manager::delete_lease(
     uint64_t subscription_id, const std::string& client_id) {
     const std::string key = make_lease_key(subscription_id, client_id);
+    const uint64_t seq = begin_write(key);
     auto [revision, status] = co_await m_conn->kv_delete(
         m_bucket, key, std::chrono::seconds(5));
+
+    // A persist_lease() for this key issued while the delete was in flight went out after it, so
+    // KV holds the lease again: report that instead of "deleted", and keep tracking it.
+    auto superseded = [&] {
+        auto it = m_leases.find(key);
+        return it != m_leases.end() && it->second.write_seq != seq;
+    };
+
     if (status.failed()) {
         if (status.code() == nats_asio::error_code::key_not_found) {
             // Already gone - a double-unsubscribe, a retried request after a network hiccup, or a
@@ -212,22 +235,28 @@ asio::awaitable<bool> lease_manager::delete_lease(
             // not_found branch already applies one layer up - this makes unsubscribe safe to
             // retry/repeat, matching subscribe's own documented idempotency, instead of the caller
             // getting a hard error for an outcome it already wanted.
+            if (superseded()) co_return lease_delete_result::superseded;
             m_log->debug("lease_manager: lease '{}' already gone - treating unsubscribe as "
                         "already-satisfied", key);
-            m_expirations.erase(key);
-            co_return true;
+            m_leases.erase(key);
+            co_return lease_delete_result::deleted;
         }
         m_log->error("lease_manager: failed to delete lease '{}': {}",
                      key, status.error());
-        co_return false;
+        co_return lease_delete_result::failed;
     }
     if (revision == 0) {
         m_log->error("lease_manager: deleted lease '{}' without a revision", key);
-        co_return false;
+        co_return lease_delete_result::failed;
+    }
+    if (superseded()) {
+        m_log->info("lease_manager: lease '{}' was renewed while its delete was in flight - "
+                    "keeping it", key);
+        co_return lease_delete_result::superseded;
     }
     m_log->debug("lease_manager: deleted lease '{}' at revision {}", key, revision);
-    m_expirations.erase(key);
-    co_return true;
+    m_leases.erase(key);
+    co_return lease_delete_result::deleted;
 }
 
 asio::awaitable<bool> lease_manager::restore_leases() {
@@ -268,7 +297,7 @@ asio::awaitable<bool> lease_manager::restore_leases() {
             }
             const auto created = entry.created == std::chrono::system_clock::time_point{}
                 ? std::chrono::system_clock::now() : entry.created;
-            m_expirations[key] = created + std::chrono::seconds(m_ttl_seconds);
+            m_leases[key].expiry = created + std::chrono::seconds(m_ttl_seconds);
             ++restored;
         } catch (const std::exception& e) {
             m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, e.what());
@@ -280,16 +309,23 @@ asio::awaitable<bool> lease_manager::restore_leases() {
 }
 
 asio::awaitable<void> lease_manager::reconcile_once() {
-    std::vector<std::string> keys;
-    keys.reserve(m_expirations.size());
-    for (const auto& [key, expiry] : m_expirations) keys.push_back(key);
+    std::vector<std::pair<std::string, uint64_t>> snapshot;
+    snapshot.reserve(m_leases.size());
+    for (const auto& [key, lease] : m_leases) snapshot.emplace_back(key, lease.write_seq);
 
-    for (const auto& key : keys) {
+    for (const auto& [key, seq] : snapshot) {
         auto [entry, status] = co_await get_lease(key);
+
+        // Re-check after the await: if the lease was deleted (unsubscribe - which handles the
+        // in-memory side itself) or written again while the lookup was in flight, this reply no
+        // longer describes it. Leave it to the next pass rather than act on a stale answer.
+        auto it = m_leases.find(key);
+        if (it == m_leases.end() || it->second.write_seq != seq) continue;
+
         if (!status.failed()) {
             const auto created = entry.created == std::chrono::system_clock::time_point{}
                 ? std::chrono::system_clock::now() : entry.created;
-            m_expirations[key] = created + std::chrono::seconds(m_ttl_seconds);
+            it->second.expiry = created + std::chrono::seconds(m_ttl_seconds);
             continue;
         }
         if (status.code() != nats_asio::error_code::key_not_found) {
@@ -305,7 +341,7 @@ asio::awaitable<void> lease_manager::reconcile_once() {
                         subscription_id, client_id);
             m_sub_mgr.remove_lease(subscription_id, client_id);
         }
-        m_expirations.erase(key);
+        m_leases.erase(it);
     }
 }
 

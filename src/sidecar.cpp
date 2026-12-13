@@ -726,15 +726,21 @@ asio::awaitable<void> sidecar_engine::on_unsubscribe_request(
         uint64_t sub_id = req.at("id").get<uint64_t>();
         std::string client_id = req.at("client_id").get<std::string>();
 
-        if (!co_await m_lease_mgr->delete_lease(sub_id, client_id)) {
+        auto deleted = co_await m_lease_mgr->delete_lease(sub_id, client_id);
+        if (deleted == lease_delete_result::failed) {
             throw std::runtime_error("failed to delete lease");
         }
 
+        // superseded: a subscribe for this same lease went out after the delete while it was in
+        // flight, so KV holds the lease again - the later request wins and the subscription
+        // stays (removed=false).
         // not_found also reports removed=true: it means the subscription is
         // already gone (e.g. lease_manager's reconciliation loop expired it
         // concurrently), which is the outcome the caller asked for.
-        auto removal = m_sub_mgr.remove_lease(sub_id, client_id);
-        bool fully_removed = removal != lease_removal::still_active;
+        bool fully_removed = false;
+        if (deleted == lease_delete_result::deleted) {
+            fully_removed = m_sub_mgr.remove_lease(sub_id, client_id) != lease_removal::still_active;
+        }
 
         reply_str = nlohmann::json({{"id", sub_id}, {"removed", fully_removed}}).dump();
 

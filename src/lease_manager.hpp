@@ -18,6 +18,14 @@ namespace sidecar {
 
 struct lease_manager_test_access;
 
+// Outcome of lease_manager::delete_lease().
+enum class lease_delete_result {
+    failed,     // the KV delete failed; nothing changed locally
+    deleted,    // the lease is gone (or already was) - drop the client's in-memory lease too
+    superseded, // a renewal of this same lease was issued while the delete was in flight, so KV
+                // holds the lease again - keep the in-memory lease (see delete_lease())
+};
+
 // Lease key format: <subscription-id>.<client-id>. The JSON value contains the
 // complete subscription record, and NATS KV max_age enforces its TTL. Periodic
 // reconciliation removes subscriptions whose records have expired.
@@ -44,8 +52,8 @@ public:
                                         const std::string& expression,
                                         const std::string& client_id);
 
-    asio::awaitable<bool> delete_lease(uint64_t subscription_id,
-                                       const std::string& client_id);
+    asio::awaitable<lease_delete_result> delete_lease(uint64_t subscription_id,
+                                                      const std::string& client_id);
 
     void stop();
 
@@ -70,7 +78,7 @@ private:
                                         std::chrono::milliseconds timeout);
     asio::awaitable<bool> restore_leases();
     asio::awaitable<void> cleanup_loop();
-    // One reconciliation pass over m_expirations, factored out of
+    // One reconciliation pass over m_leases, factored out of
     // cleanup_loop's timer-wait loop so it can be driven directly in tests
     // without waiting on a real check-interval timer.
     asio::awaitable<void> reconcile_once();
@@ -90,7 +98,22 @@ private:
     uint32_t m_check_interval_seconds;
     std::shared_ptr<spdlog::logger> m_log;
     std::unique_ptr<asio::steady_timer> m_cleanup_timer;
-    std::unordered_map<std::string, std::chrono::system_clock::time_point> m_expirations;
+
+    // Every lease this instance holds, by lease key. `write_seq` orders writes to one key: it is
+    // bumped synchronously when persist_lease()/delete_lease() issues its KV request (before the
+    // first suspension). reconcile_once() and delete_lease() note it before awaiting KV and act on
+    // the reply only if it is unchanged afterwards - otherwise a renewal was issued while their
+    // own request was in flight (all on the one I/O thread, but interleaved at co_await points),
+    // so their reply no longer describes the lease and acting on it would drop a live
+    // subscription whose lease KV holds again.
+    struct tracked_lease {
+        std::chrono::system_clock::time_point expiry;
+        uint64_t write_seq = 0;
+    };
+    std::unordered_map<std::string, tracked_lease> m_leases;
+    uint64_t m_next_write_seq = 0;
+    // Marks a write to `key` as issued now (creating its entry if needed) and returns its seq.
+    uint64_t begin_write(const std::string& key);
     std::atomic<bool> m_stopping{false};
 };
 

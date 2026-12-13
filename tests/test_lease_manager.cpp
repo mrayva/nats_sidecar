@@ -141,8 +141,8 @@ TEST(lease_manager, delete_lease_marks_record_deleted) {
     sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
 
     ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(1, "temperature > 30.0", "client-1")));
-    bool deleted = run_to_completion<bool>(ioc, lm.delete_lease(1, "client-1"));
-    EXPECT_TRUE(deleted);
+    auto deleted = run_to_completion<sidecar::lease_delete_result>(ioc, lm.delete_lease(1, "client-1"));
+    EXPECT_EQ(deleted, sidecar::lease_delete_result::deleted);
 
     auto it = conn->kv_store.find(sidecar_test::fake_connection::kv_key("leases", "1.client-1"));
     ASSERT_NE(it, conn->kv_store.end());
@@ -162,10 +162,12 @@ TEST(lease_manager, delete_lease_on_already_deleted_key_still_succeeds) {
     sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
 
     ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(1, "temperature > 30.0", "client-1")));
-    ASSERT_TRUE(run_to_completion<bool>(ioc, lm.delete_lease(1, "client-1")));
+    ASSERT_EQ(run_to_completion<sidecar::lease_delete_result>(ioc, lm.delete_lease(1, "client-1")),
+              sidecar::lease_delete_result::deleted);
 
-    bool deleted_again = run_to_completion<bool>(ioc, lm.delete_lease(1, "client-1"));
-    EXPECT_TRUE(deleted_again) << "deleting an already-gone lease must succeed, not error";
+    auto deleted_again = run_to_completion<sidecar::lease_delete_result>(ioc, lm.delete_lease(1, "client-1"));
+    EXPECT_EQ(deleted_again, sidecar::lease_delete_result::deleted)
+        << "deleting an already-gone lease must succeed, not error";
 }
 
 // This is the exact scenario broken by the nats_asio kv_get bug found during
@@ -207,6 +209,86 @@ TEST(lease_manager, reconcile_keeps_subscription_when_lease_still_present) {
     ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm)));
 
     EXPECT_EQ(sub_mgr.active_count(), 1u);
+}
+
+// --- Races between reconciliation / unsubscribe and a concurrent renewal ---
+// Everything runs on one I/O thread, but reconcile_once() and delete_lease() suspend while their
+// KV request is in flight, and a subscribe request for the same lease can run to completion in
+// that window. A stale "not found" (or a delete the renewal has since overwritten) must not
+// remove a lease that KV now holds again.
+
+TEST(lease_manager, reconcile_keeps_a_lease_renewed_while_its_lookup_was_in_flight) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_manager sub_mgr(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
+
+    const std::string expr = "temperature > 30.0";
+    uint64_t sub_id = sub_mgr.subscribe(expr, "client-1");
+    ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(sub_id, expr, "client-1")));
+    const auto kv = sidecar_test::fake_connection::kv_key("leases", "1.client-1");
+
+    // The lease has just expired server-side, so the lookup is answered "not found"...
+    conn->kv_store.erase(kv);
+    bool renewed = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "get" || renewed) co_return;
+        renewed = true;
+        // ...and while that answer is in flight the client renews (on_subscribe_request's
+        // sequence: in-memory subscribe, then persist_lease).
+        sub_mgr.subscribe(expr, "client-1");
+        EXPECT_TRUE(co_await lm.persist_lease(sub_id, expr, "client-1"));
+    };
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm)));
+    ASSERT_TRUE(renewed);
+    conn->before_kv_reply = nullptr;
+
+    ASSERT_NE(conn->kv_store.find(kv), conn->kv_store.end()) << "renewal must be in KV";
+    EXPECT_EQ(sub_mgr.active_count(), 1u)
+        << "stale not-found removed a subscription whose lease KV holds again";
+
+    // And the lease is still tracked: once it really expires, the next pass removes it.
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm)));
+    EXPECT_EQ(sub_mgr.active_count(), 1u);
+    conn->kv_store.erase(kv);
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm)));
+    EXPECT_EQ(sub_mgr.active_count(), 0u);
+}
+
+// Unsubscribe and re-subscribe for the same lease in flight together: the delete reached KV
+// first, the renewal's put after it, so KV ends up holding the lease - the subscription must
+// survive, and delete_lease() says so instead of reporting a plain success.
+TEST(lease_manager, delete_lease_reports_superseded_when_renewed_while_in_flight) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_manager sub_mgr(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
+
+    const std::string expr = "temperature > 30.0";
+    uint64_t sub_id = sub_mgr.subscribe(expr, "client-1");
+    ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(sub_id, expr, "client-1")));
+    const auto kv = sidecar_test::fake_connection::kv_key("leases", "1.client-1");
+
+    bool renewed = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "delete" || renewed) co_return;
+        renewed = true;
+        sub_mgr.subscribe(expr, "client-1");
+        EXPECT_TRUE(co_await lm.persist_lease(sub_id, expr, "client-1"));
+    };
+    auto result = run_to_completion<sidecar::lease_delete_result>(ioc, lm.delete_lease(sub_id, "client-1"));
+    ASSERT_TRUE(renewed);
+    conn->before_kv_reply = nullptr;
+
+    EXPECT_EQ(result, sidecar::lease_delete_result::superseded);
+    ASSERT_EQ(conn->kv_store.at(kv).op, nats_asio::kv_entry::operation::put);
+
+    // Still tracked by reconciliation (delete_lease must not have dropped it).
+    conn->kv_store.erase(kv);
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm)));
+    EXPECT_EQ(sub_mgr.active_count(), 0u);
 }
 
 // --- start() / ensure_bucket() ---

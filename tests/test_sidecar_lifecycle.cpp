@@ -2,6 +2,7 @@
 #include "fake_connection.hpp"
 #include "asio_test_helpers.hpp"
 #include <gtest/gtest.h>
+#include <map>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
@@ -813,6 +814,50 @@ TEST(sidecar_engine, on_unsubscribe_request_already_removed_replies_removed_true
         << "a retried/repeated unsubscribe must be idempotent, not an error: " << reply.dump();
     EXPECT_EQ(reply.at("id").get<uint64_t>(), 1u);
     EXPECT_TRUE(reply.at("removed").get<bool>());
+}
+
+// End to end through both handlers: an unsubscribe whose KV delete is in flight when the same
+// client re-subscribes. The renewal's put lands after the delete, so KV holds the lease - the
+// subscription must stay, and the unsubscribe reply must say it wasn't removed.
+TEST(sidecar_engine, unsubscribe_overtaken_by_resubscribe_keeps_subscription) {
+    asio::io_context ioc(1);
+    sidecar::sidecar_engine engine(ioc, sample_config(), make_log());
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::sidecar_engine_test_access::inject_dependencies(engine, conn);
+
+    std::map<std::string, std::string> replies;
+    conn->on_publish = [&](std::string_view subject, std::span<const char> payload)
+        -> asio::awaitable<nats_asio::status> {
+        replies[std::string(subject)].assign(payload.data(), payload.size());
+        co_return nats_asio::status{};
+    };
+    ASSERT_TRUE(run_void_to_completion(
+        ioc, sidecar::sidecar_engine_test_access::on_subscribe_request(
+                 engine, std::string("_INBOX.sub"),
+                 json_payload({{"expression", "temperature > 30.0"}, {"client_id", "client-1"}}))));
+    ASSERT_EQ(sidecar::sidecar_engine_test_access::sub_mgr(engine).active_count(), 1u);
+
+    bool resubscribed = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "delete" || resubscribed) co_return;
+        resubscribed = true;
+        co_await sidecar::sidecar_engine_test_access::on_subscribe_request(
+            engine, std::string("_INBOX.resub"),
+            json_payload({{"expression", "temperature > 30.0"}, {"client_id", "client-1"}}));
+    };
+    ASSERT_TRUE(run_void_to_completion(
+        ioc, sidecar::sidecar_engine_test_access::on_unsubscribe_request(
+                 engine, std::string("_INBOX.unsub"), json_payload({{"id", 1}, {"client_id", "client-1"}}))));
+    ASSERT_TRUE(resubscribed);
+
+    auto resub = nlohmann::json::parse(replies.at("_INBOX.resub"));
+    EXPECT_FALSE(resub.contains("error")) << resub.dump();
+    auto unsub = nlohmann::json::parse(replies.at("_INBOX.unsub"));
+    EXPECT_FALSE(unsub.contains("error")) << unsub.dump();
+    EXPECT_FALSE(unsub.at("removed").get<bool>()) << unsub.dump();
+    EXPECT_EQ(sidecar::sidecar_engine_test_access::sub_mgr(engine).active_count(), 1u)
+        << "subscription dropped although KV holds the renewed lease";
 }
 
 TEST(sidecar_engine, on_unsubscribe_request_delete_failure_replies_with_error) {

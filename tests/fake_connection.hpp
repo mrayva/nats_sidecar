@@ -141,6 +141,13 @@ public:
     std::function<bool(std::string_view bucket, std::string_view key)> fail_kv_create;
     std::function<bool(std::string_view bucket, std::string_view key)> fail_kv_update;
 
+    // Awaited by kv_get/kv_delete AFTER the server-side outcome is decided (the store has been
+    // read, or the delete applied) and BEFORE that reply is delivered - the window in which a
+    // real reply is in flight and the single I/O thread runs other handlers. Lets a test
+    // interleave a concurrent request exactly there. `op` is "get" or "delete".
+    std::function<asio::awaitable<void>(std::string_view op, std::string_view bucket,
+                                        std::string_view key)> before_kv_reply;
+
     static std::string kv_key(std::string_view bucket, std::string_view key) {
         return std::string(bucket) + "/" + std::string(key);
     }
@@ -301,19 +308,24 @@ public:
 
     asio::awaitable<std::pair<nats_asio::kv_entry, nats_asio::status>> kv_get(
         std::string_view bucket, std::string_view key, std::chrono::milliseconds) override {
+        std::pair<nats_asio::kv_entry, nats_asio::status> reply{
+            {}, nats_asio::status(nats_asio::error_code::key_not_found)};
         auto it = kv_store.find(kv_key(bucket, key));
-        if (it == kv_store.end() || it->second.op != nats_asio::kv_entry::operation::put) {
-            co_return std::pair<nats_asio::kv_entry, nats_asio::status>{
-                {}, nats_asio::status(nats_asio::error_code::key_not_found)};
+        if (it != kv_store.end() && it->second.op == nats_asio::kv_entry::operation::put) {
+            auto& entry = reply.first;
+            entry.bucket = std::string(bucket);
+            entry.key = std::string(key);
+            entry.value = it->second.value;
+            entry.revision = it->second.revision;
+            entry.created = it->second.created;
+            entry.op = it->second.op;
+            reply.second = nats_asio::status{};
         }
-        nats_asio::kv_entry entry;
-        entry.bucket = std::string(bucket);
-        entry.key = std::string(key);
-        entry.value = it->second.value;
-        entry.revision = it->second.revision;
-        entry.created = it->second.created;
-        entry.op = it->second.op;
-        co_return std::pair<nats_asio::kv_entry, nats_asio::status>{entry, nats_asio::status{}};
+        if (before_kv_reply) {
+            auto hook = before_kv_reply;
+            co_await hook("get", bucket, key);
+        }
+        co_return reply;
     }
 
     asio::awaitable<std::pair<uint64_t, nats_asio::status>> kv_delete(
@@ -330,6 +342,10 @@ public:
         it->second.op = nats_asio::kv_entry::operation::del;
         it->second.revision = next_revision++;
         auto revision = it->second.revision;
+        if (before_kv_reply) {
+            auto hook = before_kv_reply;
+            co_await hook("delete", bucket, key);
+        }
         co_return std::pair<uint64_t, nats_asio::status>{revision, nats_asio::status{}};
     }
 
