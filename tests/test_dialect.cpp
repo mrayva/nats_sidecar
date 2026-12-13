@@ -1,3 +1,4 @@
+#include <string>
 #include "dialect.hpp"
 #include <gtest/gtest.h>
 
@@ -26,6 +27,20 @@ TEST(dialect, leaves_space_separated_keywords_unchanged) {
 
 TEST(dialect, rejects_is_not_empty) {
     EXPECT_THROW(sidecar::translate_to_betree_dialect("tags is not empty"), std::runtime_error);
+}
+
+// The be-tree dialect also serves engine=pstree (it parses with be-tree's grammar), so the
+// rejection must not claim the problem is specific to engine=betree.
+TEST(dialect, is_not_empty_rejection_names_both_engines_that_lack_it) {
+    try {
+        (void)sidecar::translate_to_betree_dialect("tags is not empty");
+        FAIL() << "expected a rejection";
+    } catch (const std::runtime_error& e) {
+        std::string msg = e.what();
+        EXPECT_NE(msg.find("engine=betree"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("engine=pstree"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("engine=atree"), std::string::npos) << msg;
+    }
 }
 
 TEST(dialect, rejects_is_not_empty_among_other_clauses) {

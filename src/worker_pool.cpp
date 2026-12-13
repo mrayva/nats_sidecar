@@ -340,17 +340,9 @@ void worker_pool::worker_loop(unsigned int worker_id) {
             // shared_lock must not survive past this block - never held across the
             // asio::co_spawn'd publish coroutine below (which can suspend on backpressure/drain) -
             // see subscription_manager::tree_read_guard's own doc comment for why.
+            // Never empty: subscription_manager always holds an engine (build_matching_engine
+            // never returns null), with or without subscriptions.
             auto tree_guard = m_sub_mgr.acquire_tree();
-            if (!tree_guard) {
-                // No active subscriptions to check against - legitimately
-                // nothing to do, same as the "no match" case below. Acked (not
-                // left pending): a subscribe request only ever looks at
-                // messages from that point forward, so there's no future
-                // consumer who'd want this message redelivered.
-                if (qm.js_msg) spawn_ack(qm.js_sub, std::move(*qm.js_msg));
-                qm.payload.clear();
-                continue;
-            }
 
             if (adaptive_eligible && likely_under_pressure) {
                 // Count-only pass: get each row's match COUNT without ever materializing which

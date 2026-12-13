@@ -110,7 +110,8 @@ std::string translate_to_betree_dialect(std::string_view expr) {
 
             if (window[0] == "is" && window[1] == "not" && window[2] == "empty") {
                 throw std::runtime_error(
-                    "is not empty is not supported when engine=betree");
+                    "'is not empty' is not supported by engine=betree or engine=pstree "
+                    "(only engine=atree supports it)");
             }
             continue;
         }

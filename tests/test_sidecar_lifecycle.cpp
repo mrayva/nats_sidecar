@@ -228,6 +228,17 @@ struct sidecar_engine_test_access {
                                               std::move(payload));
     }
 
+    static void set_control_subscriptions(sidecar::sidecar_engine& engine,
+                                          nats_asio::isubscription_sptr subscribe,
+                                          nats_asio::isubscription_sptr unsubscribe,
+                                          nats_asio::isubscription_sptr stats,
+                                          nats_asio::isubscription_sptr list) {
+        engine.m_subscribe_sub = std::move(subscribe);
+        engine.m_unsubscribe_sub = std::move(unsubscribe);
+        engine.m_stats_request_sub = std::move(stats);
+        engine.m_list_subscriptions_sub = std::move(list);
+    }
+
     static asio::awaitable<void> on_list_subscriptions_request(
         sidecar::sidecar_engine& engine,
         std::optional<std::string> reply_to,
@@ -257,6 +268,27 @@ TEST(sidecar_engine, stop_workers_cancels_stats_loop) {
 
     EXPECT_TRUE(ioc.stopped());
     EXPECT_TRUE(sidecar::sidecar_engine_test_access::shutting_down(engine));
+}
+
+// Every control-request subscription is cancelled - main() restarts the io_context afterwards
+// to drain publications, and a stats or list request answered then would describe a stopped
+// worker pool. stats and list-subscriptions used to be left subscribed.
+TEST(sidecar_engine, stop_workers_cancels_every_control_subscription) {
+    asio::io_context ioc(1);
+    sidecar::sidecar_engine engine(ioc, sample_config(), make_log());
+    auto subscribe = std::make_shared<sidecar_test::fake_subscription>();
+    auto unsubscribe = std::make_shared<sidecar_test::fake_subscription>();
+    auto stats = std::make_shared<sidecar_test::fake_subscription>();
+    auto list = std::make_shared<sidecar_test::fake_subscription>();
+    sidecar::sidecar_engine_test_access::set_control_subscriptions(engine, subscribe, unsubscribe,
+                                                                   stats, list);
+
+    engine.stop_workers();
+
+    EXPECT_TRUE(subscribe->cancelled);
+    EXPECT_TRUE(unsubscribe->cancelled);
+    EXPECT_TRUE(stats->cancelled);
+    EXPECT_TRUE(list->cancelled);
 }
 
 // --- subscribe_to_inputs (multiple input subjects) ---

@@ -19,8 +19,10 @@ namespace sidecar_test {
 // Trivial isubscription for tests whose on_subscribe hook needs to return a
 // real (non-null) subscription on success.
 struct fake_subscription : public nats_asio::isubscription {
+    bool cancelled = false;
+
     uint64_t sid() noexcept override { return 1; }
-    void cancel() noexcept override {}
+    void cancel() noexcept override { cancelled = true; }
     uint32_t max_messages() const noexcept override { return 0; }
     uint32_t message_count() const noexcept override { return 0; }
 };

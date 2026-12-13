@@ -205,6 +205,10 @@ void sidecar_engine::stop_workers() {
     for (auto& js_sub : m_input_js_subs) { if (js_sub) js_sub->stop(); }
     if (m_subscribe_sub) m_subscribe_sub->cancel();
     if (m_unsubscribe_sub) m_unsubscribe_sub->cancel();
+    // The stats and list-subscriptions request handlers too: the io_context is restarted after
+    // this to drain publications, and a request answered then would report a stopped worker pool.
+    if (m_stats_request_sub) m_stats_request_sub->cancel();
+    if (m_list_subscriptions_sub) m_list_subscriptions_sub->cancel();
     if (m_lease_mgr) m_lease_mgr->stop();
     if (m_stats_timer) {
         std::error_code ec;
