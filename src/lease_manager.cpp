@@ -1,5 +1,7 @@
 #include "lease_manager.hpp"
+#include <algorithm>
 #include <charconv>
+#include <asio/this_coro.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/redirect_error.hpp>
@@ -39,6 +41,42 @@ lease_manager::get_lease(const std::string& key) {
 asio::awaitable<std::pair<std::vector<std::string>, nats_asio::status>>
 lease_manager::list_lease_keys() {
     co_return co_await m_conn->kv_keys(m_bucket, std::chrono::seconds(5));
+}
+
+asio::awaitable<void> lease_manager::get_leases(const std::vector<std::string>& keys,
+                                               const lease_get_handler& on_result) {
+    if (keys.empty()) co_return;
+    auto ex = co_await asio::this_coro::executor;
+    std::size_t next = 0;
+    std::size_t running = std::min(kMaxLeaseGetsInFlight, keys.size());
+    asio::steady_timer all_done(ex, asio::steady_timer::time_point::max());
+    // Each worker takes the next unclaimed key until none remain. All of them, and this frame,
+    // run on the one I/O thread, so the shared counters need no synchronization, and this frame
+    // (which they reference) outlives them because it waits for the last one below.
+    const std::size_t workers = running;
+    for (std::size_t w = 0; w < workers; ++w) {
+        asio::co_spawn(ex,
+            [this, &keys, &on_result, &next, &running, &all_done]() -> asio::awaitable<void> {
+                while (next < keys.size()) {
+                    const std::size_t i = next++;
+                    auto [entry, status] = co_await get_lease(keys[i]);
+                    try {
+                        on_result(i, entry, status);
+                    } catch (const std::exception& e) {
+                        m_log->error("lease_manager: handling lease '{}' failed: {}", keys[i], e.what());
+                    }
+                }
+                if (--running == 0) all_done.cancel();
+            },
+            asio::detached);
+    }
+    // Workers may all finish before this frame first suspends (a reply that completes without
+    // suspending - e.g. not connected), and cancel() only wakes a wait already pending: so wait
+    // only while some are still running. Nothing else runs between the check and the wait.
+    while (running > 0) {
+        std::error_code ec;
+        co_await all_done.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+    }
 }
 
 std::string lease_manager::make_lease_key(uint64_t subscription_id,
@@ -266,24 +304,33 @@ asio::awaitable<bool> lease_manager::restore_leases() {
         co_return false;
     }
 
-    std::size_t restored = 0;
-    for (const auto& key : keys) {
+    std::vector<std::string> valid_keys;
+    valid_keys.reserve(keys.size());
+    for (auto& key : keys) {
         uint64_t key_subscription_id = 0;
         std::string key_client_id;
         if (!parse_lease_key(key, key_subscription_id, key_client_id)) {
             m_log->warn("lease_manager: ignoring invalid lease key '{}'", key);
             continue;
         }
+        valid_keys.push_back(std::move(key));
+    }
 
-        auto [entry, get_status] = co_await get_lease(key);
+    std::size_t restored = 0;
+    co_await get_leases(valid_keys, [&](std::size_t i, nats_asio::kv_entry& entry,
+                                        const nats_asio::status& get_status) {
+        const std::string& key = valid_keys[i];
+        uint64_t key_subscription_id = 0;
+        std::string key_client_id;
+        parse_lease_key(key, key_subscription_id, key_client_id); // validated above
         if (get_status.failed() || entry.op != nats_asio::kv_entry::operation::put) {
-            continue; // It may have expired between the key scan and this get.
+            return; // It may have expired between the key scan and this get.
         }
 
         try {
             auto record = nlohmann::json::parse(
                 std::string_view(entry.value.data(), entry.value.size()));
-            if (record.value("deleted", false)) continue;
+            if (record.value("deleted", false)) return;
             const auto version = record.at("version").get<int>();
             const auto subscription_id = record.at("subscription_id").get<uint64_t>();
             const auto client_id = record.at("client_id").get<std::string>();
@@ -302,36 +349,45 @@ asio::awaitable<bool> lease_manager::restore_leases() {
         } catch (const std::exception& e) {
             m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, e.what());
         }
-    }
+    });
 
     m_log->info("lease_manager: restored {} active lease(s)", restored);
     co_return true;
 }
 
 asio::awaitable<void> lease_manager::reconcile_once() {
-    std::vector<std::pair<std::string, uint64_t>> snapshot;
-    snapshot.reserve(m_leases.size());
-    for (const auto& [key, lease] : m_leases) snapshot.emplace_back(key, lease.write_seq);
+    // One kv_get per lease rather than one listing of the bucket: a lease deleted by an
+    // unsubscribe this instance missed (control requests are core NATS, broadcast to the fleet)
+    // still has its subject in the stream as a delete marker until max_age removes it, so a key
+    // listing would keep reporting it as live for up to a whole TTL. kv_get sees the marker.
+    std::vector<std::string> keys;
+    std::vector<uint64_t> seqs;
+    keys.reserve(m_leases.size());
+    seqs.reserve(m_leases.size());
+    for (const auto& [key, lease] : m_leases) {
+        keys.push_back(key);
+        seqs.push_back(lease.write_seq);
+    }
 
-    for (const auto& [key, seq] : snapshot) {
-        auto [entry, status] = co_await get_lease(key);
-
+    co_await get_leases(keys, [&](std::size_t i, nats_asio::kv_entry& entry,
+                                  const nats_asio::status& status) {
+        const std::string& key = keys[i];
         // Re-check after the await: if the lease was deleted (unsubscribe - which handles the
         // in-memory side itself) or written again while the lookup was in flight, this reply no
         // longer describes it. Leave it to the next pass rather than act on a stale answer.
         auto it = m_leases.find(key);
-        if (it == m_leases.end() || it->second.write_seq != seq) continue;
+        if (it == m_leases.end() || it->second.write_seq != seqs[i]) return;
 
         if (!status.failed()) {
             const auto created = entry.created == std::chrono::system_clock::time_point{}
                 ? std::chrono::system_clock::now() : entry.created;
             it->second.expiry = created + std::chrono::seconds(m_ttl_seconds);
-            continue;
+            return;
         }
         if (status.code() != nats_asio::error_code::key_not_found) {
             m_log->warn("lease_manager: failed to reconcile lease '{}': {}",
                         key, status.error());
-            continue;
+            return;
         }
 
         uint64_t subscription_id = 0;
@@ -342,7 +398,7 @@ asio::awaitable<void> lease_manager::reconcile_once() {
             m_sub_mgr.remove_lease(subscription_id, client_id);
         }
         m_leases.erase(it);
-    }
+    });
 }
 
 asio::awaitable<void> lease_manager::cleanup_loop() {

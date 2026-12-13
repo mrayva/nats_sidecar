@@ -251,6 +251,11 @@ endif()
 
 # --- benchmarks ---
 if(SIDECAR_BUILD_BENCHMARKS)
+    add_executable(lease_reconcile_bench benchmarks/lease_reconcile_bench.cpp)
+    target_link_libraries(lease_reconcile_bench PRIVATE sidecar_lib)
+    target_include_directories(lease_reconcile_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    set_target_properties(lease_reconcile_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
     add_executable(matching_engine_bench benchmarks/matching_engine_bench.cpp)
     target_link_libraries(matching_engine_bench PRIVATE sidecar_lib)
     target_compile_options(matching_engine_bench PRIVATE ${SIDECAR_WARNING_FLAGS})

@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -89,6 +90,16 @@ private:
     get_lease(const std::string& key);
     asio::awaitable<std::pair<std::vector<std::string>, nats_asio::status>>
     list_lease_keys();
+    // get_lease() for every key, with up to kMaxLeaseGetsInFlight requests outstanding, calling
+    // on_result(index into keys, entry, status) on the I/O thread as each reply arrives (so in
+    // completion order, not key order). Returns once every key has been handled. A pass with one
+    // request in flight at a time spent ~155us per lease on a local server - nearly all of it
+    // round-trip wait - and would grow with network latency to a remote one.
+    static constexpr std::size_t kMaxLeaseGetsInFlight = 64;
+    using lease_get_handler =
+        std::function<void(std::size_t, nats_asio::kv_entry&, const nats_asio::status&)>;
+    asio::awaitable<void> get_leases(const std::vector<std::string>& keys,
+                                     const lease_get_handler& on_result);
 
     asio::io_context& m_ioc;
     nats_asio::iconnection_sptr m_conn;

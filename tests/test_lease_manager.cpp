@@ -4,11 +4,14 @@
 #include "asio_test_helpers.hpp"
 #include <asio/co_spawn.hpp>
 #include <asio/io_context.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/use_awaitable.hpp>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/sinks/null_sink.h>
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <string>
 
 namespace sidecar {
@@ -21,6 +24,9 @@ namespace sidecar {
 struct lease_manager_test_access {
     static asio::awaitable<void> reconcile_once(lease_manager& lm) {
         return lm.reconcile_once();
+    }
+    static asio::awaitable<bool> restore_leases(lease_manager& lm) {
+        return lm.restore_leases();
     }
 };
 
@@ -358,4 +364,71 @@ TEST(lease_manager, start_refuses_existing_bucket_with_mismatched_ttl) {
     };
 
     EXPECT_FALSE(run_to_completion<bool>(ioc, lm.start()));
+}
+
+// Reconcile and restore issue their kv_gets concurrently (bounded): replies held open by the
+// hook below pile up, and every lease is still judged on its own reply - expired ones dropped,
+// live ones kept, and a restart restores exactly the live ones.
+namespace {
+struct in_flight_probe {
+    std::size_t now = 0;
+    std::size_t max = 0;
+    std::function<asio::awaitable<void>(std::string_view, std::string_view, std::string_view)>
+    hook(asio::io_context& ioc) {
+        return [this, &ioc](std::string_view op, std::string_view, std::string_view)
+                   -> asio::awaitable<void> {
+            if (op != "get") co_return;
+            max = std::max(max, ++now);
+            asio::steady_timer t(ioc, std::chrono::milliseconds(1));
+            co_await t.async_wait(asio::use_awaitable);
+            --now;
+        };
+    }
+};
+} // namespace
+
+TEST(lease_manager, reconcile_and_restore_look_up_leases_concurrently) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_manager sub_mgr(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
+
+    constexpr std::size_t kLeases = 300;
+    std::vector<uint64_t> ids;
+    for (std::size_t i = 0; i < kLeases; ++i) {
+        const std::string expr = "temperature > " + std::to_string(i) + ".5";
+        ids.push_back(sub_mgr.subscribe(expr, "client-1"));
+        ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(ids.back(), expr, "client-1")));
+    }
+    // Every third lease expires server-side.
+    std::size_t expired = 0;
+    for (std::size_t i = 0; i < kLeases; i += 3) {
+        conn->kv_store.erase(sidecar_test::fake_connection::kv_key(
+            "leases", std::to_string(ids[i]) + ".client-1"));
+        ++expired;
+    }
+
+    in_flight_probe probe;
+    conn->before_kv_reply = probe.hook(ioc);
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm),
+                                       std::chrono::seconds(20)));
+    EXPECT_GT(probe.max, 1u) << "lookups never overlapped";
+    EXPECT_LE(probe.max, 64u) << "more lookups in flight than the cap";
+    EXPECT_EQ(probe.now, 0u);
+    EXPECT_EQ(sub_mgr.active_count(), kLeases - expired);
+
+    // A restarted instance restores exactly the surviving leases.
+    sidecar::subscription_manager restarted(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm2(ioc, conn, restarted, "leases", 60, 60, make_log());
+    in_flight_probe probe2;
+    conn->before_kv_reply = probe2.hook(ioc);
+    ASSERT_TRUE(run_to_completion<bool>(ioc, sidecar::lease_manager_test_access::restore_leases(lm2),
+                                        std::chrono::seconds(20)));
+    conn->before_kv_reply = nullptr;
+    EXPECT_GT(probe2.max, 1u) << "restore lookups never overlapped";
+    EXPECT_LE(probe2.max, 64u);
+    EXPECT_EQ(restarted.active_count(), kLeases - expired);
+    for (std::size_t i = 0; i < kLeases; ++i) {
+        EXPECT_EQ(restarted.get_subscription(ids[i]).has_value(), i % 3 != 0) << "lease " << i;
+    }
 }
