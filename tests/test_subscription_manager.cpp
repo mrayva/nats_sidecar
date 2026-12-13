@@ -517,3 +517,69 @@ TEST(subscription_manager, pstree_remove_lease_concurrent_with_search_does_not_r
     remover.join();
     // Reaching here without crashing/hanging under TSan is the actual assertion.
 }
+
+// A rejected subscribe must not rebuild pstree's tree (O(subscription count) under the exclusive
+// lock): pstree's insert() is atomic, so the live engine object is kept as-is. a-tree/be-tree
+// make no such guarantee and still rebuild (a new engine object).
+TEST(subscription_manager, failed_subscribe_rebuilds_only_when_insert_is_not_atomic) {
+    for (auto engine : {sidecar::engine_type::atree, sidecar::engine_type::betree,
+                        sidecar::engine_type::pstree}) {
+        sidecar::subscription_manager mgr(sample_attributes(), "test.output", make_log(), engine);
+        uint64_t id = mgr.subscribe("temperature > 30.0", "client-1");
+
+        const sidecar::matching_engine* before = nullptr;
+        bool atomic = false;
+        {
+            auto tree = mgr.acquire_tree();
+            before = tree.operator->();
+            atomic = tree->insert_is_atomic();
+        }
+        EXPECT_EQ(atomic, engine == sidecar::engine_type::pstree);
+
+        EXPECT_THROW(mgr.subscribe("not a valid !! expr", "client-1"), sidecar::matching_engine_error);
+        EXPECT_EQ(mgr.active_count(), 1u);
+
+        auto tree = mgr.acquire_tree();
+        if (atomic) {
+            EXPECT_EQ(tree.operator->(), before) << "pstree must not be rebuilt on a failed insert";
+        } else {
+            EXPECT_NE(tree.operator->(), before) << "non-atomic engines keep the rebuild safety net";
+        }
+        auto sink = tree->make_event();
+        sink->with_float("temperature", 40.0);
+        auto result = tree->search(*sink);
+        EXPECT_EQ(result, std::vector<uint64_t>{id}) << "engine " << static_cast<int>(engine);
+    }
+}
+
+// The atomicity insert_is_atomic() promises for pstree, exercised on the hard case: an OR'd
+// expression whose FIRST clause inserts successfully and whose second is rejected (a literal
+// `true` - pstree can't index an unconditional clause). The first clause must be rolled back.
+TEST(subscription_manager, pstree_partially_inserted_or_expression_is_rolled_back) {
+    sidecar::subscription_manager mgr(sample_attributes(), "test.output", make_log(),
+                                      sidecar::engine_type::pstree);
+    EXPECT_THROW(mgr.subscribe("temperature > 30.0 or true", "client-1"),
+                 sidecar::matching_engine_error);
+    EXPECT_EQ(mgr.active_count(), 0u);
+
+    auto tree = mgr.acquire_tree();
+    auto sink = tree->make_event();
+    sink->with_float("temperature", 40.0);
+    EXPECT_TRUE(tree->search(*sink).empty());
+}
+
+TEST(subscription_manager, validate_expression_never_touches_live_state) {
+    for (auto engine : {sidecar::engine_type::atree, sidecar::engine_type::betree,
+                        sidecar::engine_type::pstree}) {
+        sidecar::subscription_manager mgr(sample_attributes(), "test.output", make_log(), engine);
+        EXPECT_NO_THROW(mgr.validate_expression("temperature > 30.0"));
+        EXPECT_THROW(mgr.validate_expression("not a valid !! expr"), sidecar::matching_engine_error);
+        EXPECT_EQ(mgr.active_count(), 0u);
+        EXPECT_FALSE(mgr.find_by_expression("temperature > 30.0").has_value());
+
+        auto tree = mgr.acquire_tree();
+        auto sink = tree->make_event();
+        sink->with_float("temperature", 40.0);
+        EXPECT_TRUE(tree->search(*sink).empty()) << "engine " << static_cast<int>(engine);
+    }
+}

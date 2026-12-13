@@ -14,6 +14,7 @@
 #include <zerialize/protocols/bson.hpp>
 #include <zerialize/protocols/beve.hpp>
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -202,6 +203,53 @@ TEST(event_bridge_matching, type_mismatch_marks_undefined_and_does_not_match) {
         *snap, schema, sidecar::binary_format::msgpack, as_char_span(buf), make_log());
     ASSERT_TRUE(result.has_value());
     EXPECT_TRUE(result->empty());
+}
+
+// A NaN float must not fail the match (pstree's double key encoding rejects NaN outright, which
+// used to surface as a search() failure - poisoning the message, or a whole columnar batch). NaN
+// is treated as an absent value, identically across all three engines.
+TEST(event_bridge_matching, nan_float_is_treated_as_undefined_on_every_engine) {
+    std::vector<sidecar::attribute_def> defs = {{"amount", sidecar::attribute_type::float_val}};
+    sidecar::attribute_schema schema(defs);
+    for (auto engine : {sidecar::engine_type::atree, sidecar::engine_type::betree,
+                        sidecar::engine_type::pstree}) {
+        sidecar::subscription_manager mgr(defs, "test.output", make_log(), engine);
+        uint64_t gt_id = mgr.subscribe("amount > 1.0", "client-1");
+        uint64_t null_id = mgr.subscribe("amount is null", "client-1");
+        auto snap = mgr.acquire_tree();
+        ASSERT_TRUE(snap);
+
+        auto buf = zerialize::serialize<zerialize::MsgPack>(
+            zerialize::dyn::map({{"amount", std::numeric_limits<double>::quiet_NaN()}}));
+        auto result = sidecar::deserialize_and_match(
+            *snap, schema, sidecar::binary_format::msgpack, as_char_span(buf), make_log());
+        ASSERT_TRUE(result.has_value()) << "engine " << static_cast<int>(engine);
+        EXPECT_FALSE(contains(*result, gt_id)) << "engine " << static_cast<int>(engine);
+        EXPECT_TRUE(contains(*result, null_id)) << "engine " << static_cast<int>(engine);
+    }
+}
+
+TEST(event_bridge_columnar, nan_row_does_not_poison_pstree_batch) {
+    std::vector<sidecar::attribute_def> defs = {{"amount", sidecar::attribute_type::float_val}};
+    sidecar::attribute_schema schema(defs);
+    sidecar::subscription_manager mgr(defs, "test.output", make_log(), sidecar::engine_type::pstree);
+    uint64_t id = mgr.subscribe("amount > 1.0", "client-1");
+    auto snap = mgr.acquire_tree();
+    ASSERT_TRUE(snap);
+
+    auto buf = zerialize::serialize<zerialize::MsgPack>(zerialize::dyn::map({
+        {"amount", zerialize::dyn::array({std::numeric_limits<double>::quiet_NaN(), 5.0})},
+    }));
+    auto result = sidecar::deserialize_and_match_columnar(
+        *snap, schema, sidecar::binary_format::msgpack, as_char_span(buf), make_log());
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_TRUE(contains((*result)[0].matched_ids, id));
+
+    auto count = sidecar::count_match_columnar_batch(
+        *snap, schema, sidecar::binary_format::msgpack, as_char_span(buf), make_log());
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(count->matched_row_count, 1u);
 }
 
 TEST(event_bridge_matching, matches_bool_string_and_list_attributes) {

@@ -641,6 +641,11 @@ asio::awaitable<void> sidecar_engine::on_subscribe_request(
         if (m_sub_mgr.find_by_expression(expression)) {
             sub_id = m_sub_mgr.subscribe(expression, client_id);
         } else {
+            // Validate BEFORE resolve_id(): the registry is permanent (deny_delete) and its
+            // kv_create is irreversible, so an expression the engine would reject must never
+            // reach it - otherwise every typo'd/junk expression permanently consumes a registry
+            // entry and id. Throws matching_engine_error -> "Invalid expression" reply below.
+            m_sub_mgr.validate_expression(expression);
             auto [id, reg_status] = co_await m_registry->resolve_id(expression);
             if (reg_status.failed()) {
                 throw std::runtime_error(

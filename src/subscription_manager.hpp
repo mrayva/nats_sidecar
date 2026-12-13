@@ -74,6 +74,12 @@ public:
     // (new or existing). Throws matching_engine_error on invalid expression.
     uint64_t subscribe(const std::string& expression, const std::string& client_id);
 
+    // Throws matching_engine_error if `expression` would be rejected by this manager's engine,
+    // without touching any live state. Lets a caller check an expression before doing anything
+    // irreversible with it (see sidecar_engine::on_subscribe_request(), which must not register
+    // an invalid expression in the permanent subscription registry).
+    void validate_expression(const std::string& expression) const;
+
     // Restore a persisted subscription using its original ID. Returns false
     // if the record conflicts with already-restored state.
     bool restore(uint64_t subscription_id, const std::string& expression,

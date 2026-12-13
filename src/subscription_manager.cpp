@@ -131,10 +131,10 @@ uint64_t subscription_manager::subscribe(const std::string& expression,
     } catch (...) {
         // Safety net, not the common case: an engine's insert() rejecting an invalid expression
         // should leave it untouched, but rebuild from live subscriptions (unchanged - the new
-        // sub was never added) rather than assume that's true for all three engines. Costs no
-        // more than the old code already paid unconditionally for every invalid-expression
-        // rejection.
-        rebuild_tree_locked();
+        // sub was never added) unless the engine guarantees that (insert_is_atomic()). The
+        // rebuild is O(subscription count) under the exclusive lock, so skipping it where it's
+        // provably unnecessary keeps a bad expression from stalling every worker.
+        if (!m_tree->insert_is_atomic()) rebuild_tree_locked();
         throw;
     }
     ++m_next_id;
@@ -150,6 +150,13 @@ uint64_t subscription_manager::subscribe(const std::string& expression,
     m_log->info("New subscription {} for expression '{}', client '{}'",
                id, expression, client_id);
     return id;
+}
+
+void subscription_manager::validate_expression(const std::string& expression) const {
+    // A throwaway engine, never the live one: no lock needed (m_engine/m_attributes are
+    // immutable after construction) and the live tree is never touched, so validation can't
+    // stall workers or leave anything behind.
+    build_matching_engine(m_engine, m_attributes)->insert(1, expression);
 }
 
 bool subscription_manager::restore(uint64_t subscription_id,
@@ -174,7 +181,7 @@ bool subscription_manager::restore(uint64_t subscription_id,
     try {
         m_tree->insert(subscription_id, expression);
     } catch (...) {
-        rebuild_tree_locked();
+        if (!m_tree->insert_is_atomic()) rebuild_tree_locked();
         throw;
     }
 

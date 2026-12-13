@@ -180,6 +180,13 @@ public:
     // Defaults false for every engine but pstree.
     virtual bool supports_remove() const { return false; }
 
+    // True iff a throwing insert() is guaranteed to leave the engine exactly as it was (nothing
+    // partially inserted). subscription_manager skips its O(subscription count) rebuild-on-failure
+    // safety net when this holds - that rebuild runs under the exclusive tree lock, stalling every
+    // worker. pstree's insert() rolls back every clause it inserted before rethrowing; a-tree and
+    // be-tree make no such guarantee, so they keep the rebuild.
+    virtual bool insert_is_atomic() const { return false; }
+
     // Removes `id` from the live tree in place - genuinely incremental, not a rebuild. Only ever
     // called after supports_remove() has been confirmed true for this engine; the base-class
     // default throws rather than silently no-op'ing, matching search_count()'s own "unsupported

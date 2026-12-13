@@ -5,6 +5,7 @@
 #include "match_timing.hpp"
 #include "matching_engine.hpp"
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <zerialize/zerialize.hpp>
 #include <zerialize/protocols/msgpack.hpp>
@@ -106,7 +107,15 @@ bool populate_event(
 
                 case attribute_type::float_val:
                     if (value.isFloat()) {
-                        builder.with_float(key_sv, value.asDouble());
+                        // NaN is treated as absent: it has no position in an ordering, and
+                        // pstree's key encoding rejects it outright - passing it through made
+                        // search() throw, failing the whole message (or columnar batch).
+                        double d = value.asDouble();
+                        if (std::isnan(d)) {
+                            builder.with_undefined(key_sv);
+                        } else {
+                            builder.with_float(key_sv, d);
+                        }
                     } else if (value.isInt() || value.isUInt()) {
                         builder.with_float(key_sv, static_cast<double>(value.asInt64()));
                     } else {

@@ -672,6 +672,14 @@ TEST(sidecar_engine, on_subscribe_request_invalid_expression_replies_with_error)
     ASSERT_TRUE(reply.contains("error"));
     EXPECT_NE(reply.at("error").get<std::string>().find("Invalid expression"), std::string::npos);
     EXPECT_EQ(sidecar::sidecar_engine_test_access::sub_mgr(engine).active_count(), 0u);
+
+    // The registry is permanent (deny_delete) - an invalid expression must be rejected before
+    // it is ever written there, not after.
+    const std::string registry_prefix = sample_config().registry_bucket + "/";
+    for (const auto& [key, record] : conn->kv_store) {
+        EXPECT_NE(key.rfind(registry_prefix, 0), 0u)
+            << "invalid expression was written to the registry as '" << key << "'";
+    }
 }
 
 TEST(sidecar_engine, on_subscribe_request_rolls_back_new_subscription_on_persist_failure) {

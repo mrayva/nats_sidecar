@@ -450,7 +450,7 @@ attributes:
 |------|-------------|
 | `boolean` / `bool` | True/false |
 | `integer` / `int` | 64-bit signed integer |
-| `float` / `double` | 64-bit floating point |
+| `float` / `double` | 64-bit floating point. A `NaN` value is treated as absent (it satisfies `is null`, and no comparison), identically on every engine |
 | `string` / `str` | UTF-8 string |
 | `string_list` | Array of strings |
 | `integer_list` / `int_list` | Array of integers |

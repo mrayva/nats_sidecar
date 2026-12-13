@@ -855,6 +855,11 @@ public:
 
     bool supports_remove() const override { return true; }
 
+    // insert() deletes every clause it already inserted before rethrowing (see its catch blocks);
+    // the failure paths before the clause loop (dialect translation, parsing, DNF extraction)
+    // never touch m_pstd at all.
+    bool insert_is_atomic() const override { return true; }
+
     // Genuinely incremental delete, backed directly by PSTDynamic::deleteSubscription()
     // (Algorithm 6) - already proven safe by this class's own insert() rollback path (see its own
     // comment: an insert that fails partway through already calls deleteSubscription() on
