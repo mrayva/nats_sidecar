@@ -767,3 +767,154 @@ TEST(event_bridge_arrow, row_mode_rejects_arrow_format) {
         *snap, schema, sidecar::binary_format::arrow, as_span(stream), make_log());
     EXPECT_FALSE(result.has_value());
 }
+
+// --- Untrusted / corrupt IPC input ---
+// Arrow input arrives straight off the wire. The IPC reader checks message framing and that each
+// buffer lies inside the message body, but NOT the buffers' contents - a string column's offsets
+// pointing past its data, or a batch claiming more rows than its columns hold, decode "fine" and
+// then read out of bounds. ArrowColumnarRows must reject these up front (ValidateFull()), so the
+// message is term'd as malformed instead of crashing or leaking memory into a published row.
+
+namespace {
+
+// Replaces the first occurrence of `from` in `bytes` with `to` (same size); false if not found.
+bool patch_bytes(std::vector<char>& bytes, const std::vector<char>& from, const std::vector<char>& to) {
+    auto it = std::search(bytes.begin(), bytes.end(), from.begin(), from.end());
+    if (it == bytes.end()) return false;
+    std::copy(to.begin(), to.end(), it);
+    return true;
+}
+
+std::vector<char> le32(std::initializer_list<int32_t> values) {
+    std::vector<char> out;
+    for (int32_t v : values) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((static_cast<uint32_t>(v) >> (8 * i)) & 0xff));
+    }
+    return out;
+}
+
+// A valid ["abcd", "efgh"] string column, then its serialized offsets buffer [0, 4, 8] patched to
+// [0, 4, 0x7fffff00] - row 1's value now "spans" ~2GB past the 8-byte data buffer.
+std::vector<char> string_stream_with_out_of_range_offset() {
+    auto stream = build_arrow_ipc_stream(
+        {"symbol"}, {string_array({std::string("abcd"), std::string("efgh")})});
+    EXPECT_TRUE(patch_bytes(stream, le32({0, 4, 8}), le32({0, 4, 0x7fffff00})));
+    return stream;
+}
+
+// Batch header says 1000 rows, the column holds 2.
+std::vector<char> stream_with_row_count_exceeding_column_length() {
+    auto values = int64_array({42, 7});
+    auto schema = arrow::schema({arrow::field("value", values->type(), true)});
+    auto batch = arrow::RecordBatch::Make(schema, 1000, {values});
+    auto sink = *arrow::io::BufferOutputStream::Create();
+    auto writer = *arrow::ipc::MakeStreamWriter(sink, schema);
+    EXPECT_TRUE(writer->WriteRecordBatch(*batch).ok());
+    EXPECT_TRUE(writer->Close().ok());
+    auto buffer = *sink->Finish();
+    return std::vector<char>(reinterpret_cast<const char*>(buffer->data()),
+                             reinterpret_cast<const char*>(buffer->data()) + buffer->size());
+}
+
+std::vector<char> two_batch_stream() {
+    auto first = int64_array({1, 2});
+    auto second = int64_array({42});
+    auto schema = arrow::schema({arrow::field("value", first->type(), true)});
+    auto sink = *arrow::io::BufferOutputStream::Create();
+    auto writer = *arrow::ipc::MakeStreamWriter(sink, schema);
+    EXPECT_TRUE(writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema, 2, {first})).ok());
+    EXPECT_TRUE(writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema, 1, {second})).ok());
+    EXPECT_TRUE(writer->Close().ok());
+    auto buffer = *sink->Finish();
+    return std::vector<char>(reinterpret_cast<const char*>(buffer->data()),
+                             reinterpret_cast<const char*>(buffer->data()) + buffer->size());
+}
+
+} // namespace
+
+TEST(arrow_columnar_rows, rejects_string_offsets_past_data_buffer) {
+    auto stream = string_stream_with_out_of_range_offset();
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+TEST(arrow_columnar_rows, rejects_row_count_exceeding_column_length) {
+    auto stream = stream_with_row_count_exceeding_column_length();
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+TEST(arrow_columnar_rows, rejects_truncated_stream) {
+    auto stream = build_arrow_ipc_stream({"value"}, {int64_array({1, 2, 3})});
+    for (std::size_t cut : {stream.size() / 4, stream.size() / 2, stream.size() - 9}) {
+        std::vector<char> truncated(stream.begin(), stream.begin() + static_cast<std::ptrdiff_t>(cut));
+        EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(truncated)), std::runtime_error)
+            << "cut at " << cut << " of " << stream.size();
+    }
+}
+
+// Only one RecordBatch per message is supported (what pg_arrow produces). A second batch used to
+// be silently ignored - its rows never matched or published, and the message was still acked.
+TEST(arrow_columnar_rows, rejects_more_than_one_batch) {
+    auto stream = two_batch_stream();
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+TEST(event_bridge_arrow, corrupt_batch_is_malformed_on_both_match_paths) {
+    std::vector<sidecar::attribute_def> defs = {{"symbol", sidecar::attribute_type::string}};
+    sidecar::attribute_schema schema(defs);
+    sidecar::subscription_manager mgr(defs, "test.output", make_log(), sidecar::engine_type::pstree);
+    mgr.subscribe("symbol = \"abcd\"", "client-1");
+    auto snap = mgr.acquire_tree();
+    ASSERT_TRUE(snap);
+
+    auto stream = string_stream_with_out_of_range_offset();
+    EXPECT_FALSE(sidecar::deserialize_and_match_columnar(
+        *snap, schema, sidecar::binary_format::arrow, as_span(stream), make_log(),
+        sidecar::binary_format::msgpack).has_value());
+    EXPECT_FALSE(sidecar::count_match_columnar_batch(
+        *snap, schema, sidecar::binary_format::arrow, as_span(stream), make_log()).has_value());
+}
+
+// Mutation sweep: every single-byte corruption of a valid mixed-type batch must either be
+// rejected or decode to something the full match path reads safely - never crash or read out of
+// bounds. Most useful under the ASan build (build-asan), where an out-of-bounds read that happens
+// not to segfault still fails the run.
+TEST(event_bridge_arrow, every_single_byte_corruption_is_handled_safely) {
+    std::vector<sidecar::attribute_def> defs = {
+        {"value", sidecar::attribute_type::integer},
+        {"price", sidecar::attribute_type::float_val},
+        {"symbol", sidecar::attribute_type::string},
+        {"flag", sidecar::attribute_type::boolean},
+    };
+    sidecar::attribute_schema schema(defs);
+    sidecar::subscription_manager mgr(defs, "test.output", make_log(), sidecar::engine_type::pstree);
+    mgr.subscribe("value > 10 and symbol = \"GOOG\"", "client-1");
+    mgr.subscribe("price < 50.0 or flag", "client-1");
+    mgr.subscribe("symbol is null", "client-1");
+    auto snap = mgr.acquire_tree();
+    ASSERT_TRUE(snap);
+
+    const auto original = build_arrow_ipc_stream(
+        {"value", "price", "symbol", "flag"},
+        {int64_array({42, std::nullopt, -7}), double_array({3.5, 100.0, std::nullopt}),
+         string_array({std::string("AAPL"), std::nullopt, std::string("GOOG")}),
+         bool_array({true, std::nullopt, false})});
+    ASSERT_TRUE(sidecar::deserialize_and_match_columnar(
+        *snap, schema, sidecar::binary_format::arrow, as_span(original), make_log(),
+        sidecar::binary_format::msgpack).has_value());
+
+    std::size_t rejected = 0;
+    for (std::size_t pos = 0; pos < original.size(); ++pos) {
+        for (unsigned char mask : {0x01u, 0x80u, 0xffu}) {
+            auto mutated = original;
+            mutated[pos] = static_cast<char>(static_cast<unsigned char>(mutated[pos]) ^ mask);
+            auto result = sidecar::deserialize_and_match_columnar(
+                *snap, schema, sidecar::binary_format::arrow, as_span(mutated), make_log(),
+                sidecar::binary_format::msgpack);
+            (void)sidecar::count_match_columnar_batch(
+                *snap, schema, sidecar::binary_format::arrow, as_span(mutated), make_log());
+            if (!result) ++rejected;
+        }
+    }
+    // Sanity: the sweep really exercised the rejection path, not just harmless padding bytes.
+    EXPECT_GT(rejected, 0u);
+}

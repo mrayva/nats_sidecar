@@ -375,6 +375,16 @@ cross-format translation among the 6 non-arrow formats is not yet supported (`ou
 as a general, format-agnostic mechanism for this reason, but only Arrow's asymmetry requires it
 today). Like `format` itself, `output_format` is process-wide, not per-connection.
 
+**Every Arrow message is validated before any row is read.** Input is treated as untrusted:
+each batch goes through Arrow's `ValidateFull()` (offsets, lengths and UTF-8 checked against the
+real buffer sizes), and a stream must hold exactly one `RecordBatch`. A message that fails either
+check is malformed - counted in `match_failures` and `term`'d on JetStream input, exactly like an
+undecodable payload in any other format - rather than read out of bounds (previously a string
+column with corrupt offsets could crash the process or copy unrelated memory into a published
+row, and a second batch was silently dropped while the message was still acked). Cost: roughly
+3-7% of `sidecar_pipeline_bench` throughput at low fan-out (more for wider records, since every
+column is validated - matched rows are republished whole).
+
 **Type mapping** (Arrow -> `attribute_type`):
 
 | Arrow type | `attribute_type` | Notes |

@@ -405,6 +405,32 @@ public:
         // columns) batch: n_/keys_/key_views_/columns_ all stay at their default-empty state.
         if (!batch_) return;
 
+        // The payload is untrusted wire input. The IPC reader checks message framing and that
+        // every buffer lies inside the message body, but not what the buffers SAY: a string
+        // column whose offsets point past its data buffer decodes without error and then reads
+        // out of bounds (a segfault, or another message's bytes copied into a published row) the
+        // moment a cell is touched. ValidateFull() checks offsets, lengths and UTF-8 against the
+        // real buffer sizes - O(batch bytes), the same order as the decode that follows anyway.
+        status = batch_->ValidateFull();
+        if (!status.ok()) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: invalid RecordBatch: " + status.ToString());
+        }
+
+        // One RecordBatch per message is the contract (what pg_arrow's rows_to_arrow() emits).
+        // A further batch used to be silently ignored - its rows never matched or published while
+        // the message was still acked - so reject the whole message instead.
+        std::shared_ptr<arrow::RecordBatch> extra;
+        status = reader->ReadNext(&extra);
+        if (!status.ok()) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: failed to read past the RecordBatch: " + status.ToString());
+        }
+        if (extra) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: IPC stream holds more than one RecordBatch; send one per message");
+        }
+
         n_ = batch_->num_rows();
         const int num_columns = batch_->num_columns();
         keys_.reserve(static_cast<std::size_t>(num_columns));
