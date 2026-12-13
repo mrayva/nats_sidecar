@@ -197,6 +197,19 @@ std::vector<diff_case> differential_cases() {
         {"not_one_of_absent",   "not (tags one of (\"x\"))",     {}, false, false},
         {"not_one_of_present",  "not (tags one of (\"x\"))",     {.tags = std::vector<std::string>{"z"}}, true, false},
 
+        // --- or/and with one side's attribute ABSENT (three-valued: unknown or true = true) ---
+        {"or_lhs_absent_rhs_true",  "count > 1000 or name = \"AAPL\"", {.name = std::string("AAPL")}, true},
+        {"or_rhs_absent_lhs_true",  "name = \"AAPL\" or count > 1000", {.name = std::string("AAPL")}, true},
+        {"or_nested_and_absent",    "count = 1 or (name = \"CA\" and amount > 1.0)",
+            {.amount = 2.0, .name = std::string("CA")}, true},
+        {"or_both_absent",          "count > 1000 or name = \"AAPL\"", {}, false},
+        {"and_one_absent",          "count > 1000 and name = \"AAPL\"", {.name = std::string("AAPL")}, false},
+        {"is_null_or_absent",       "name is null or count = 5", {}, true},
+
+        // --- is empty on an ABSENT list attribute ---
+        {"is_empty_absent",         "tags is empty", {}, false, false},
+        {"not_is_empty_absent",     "not (tags is empty)", {}, false, false},
+
         // --- is empty (list attribute) ---
         {"is_empty_true",  "tags is empty", {.tags = std::vector<std::string>{}}, true, false},
         {"is_empty_false", "tags is empty", {.tags = std::vector<std::string>{"a"}}, false, false},

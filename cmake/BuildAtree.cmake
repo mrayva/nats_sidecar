@@ -8,7 +8,7 @@ include(FetchContent)
 FetchContent_Declare(
     atree
     GIT_REPOSITORY https://github.com/mrayva/a-tree.git
-    GIT_TAG        0848a5e6b00121803525455a01c46ffdebedc064
+    GIT_TAG        e751d9d53a99c7dd56df8ca3d01954644eb4c876
     GIT_SHALLOW    TRUE
     SYSTEM
 )
