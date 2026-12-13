@@ -400,7 +400,10 @@ int main(int argc, char** argv) {
         {"trade_volume", sidecar::attribute_type::integer},
     };
     sidecar::attribute_schema schema(attrs);
-    sidecar::subscription_manager subscriptions(attrs, "output", log, engine);
+    // Output subjects are "<this prefix>.<id>" - the subscription_manager's prefix is what the
+    // publish path uses (cfg.output_prefix below is only echoed in subscribe replies). Kept equal
+    // to it so a real-NATS run (publish=real) publishes where cfg says: bench.output.<id>.
+    sidecar::subscription_manager subscriptions(attrs, "bench.output", log, engine);
 
     constexpr unsigned kSubSeed = 42;
     auto exprs = generate_subscriptions(k, s, kSubSeed);
