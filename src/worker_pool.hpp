@@ -48,7 +48,7 @@ public:
         std::size_t queue_bytes = 0;
         std::size_t publish_inflight = 0;
         std::size_t publish_inflight_bytes = 0;
-        // Wall-clock time spent resolving output_subjects and estimating publish size for a
+        // Wall-clock time spent estimating publish size and reserving publish capacity for a
         // matched row (worker_pool.cpp, between search() returning and the publish coroutine
         // being handed to asio::co_spawn()) - NOT the async publish coroutine itself (frame
         // serialization/write/backpressure wait live there, deliberately excluded: mixing real

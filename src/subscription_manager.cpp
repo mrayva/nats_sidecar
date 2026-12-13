@@ -267,8 +267,7 @@ std::optional<std::string> subscription_manager::output_subject(uint64_t id,
                                                                  bool use_updates_prefix) const {
     std::shared_lock lock(m_mutex);
     if (find_locked(id) == nullptr) return std::nullopt;
-    const std::string& prefix = use_updates_prefix ? m_output_updates_prefix : m_output_prefix;
-    return fmt::format(FMT_COMPILE("{}.{}"), prefix, id);
+    return fmt::format(FMT_COMPILE("{}.{}"), output_prefix(use_updates_prefix), id);
 }
 
 std::size_t subscription_manager::active_count() const {

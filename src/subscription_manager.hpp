@@ -135,6 +135,14 @@ public:
     // or care which; it just builds whichever string the caller asked for).
     std::optional<std::string> output_subject(uint64_t id, bool use_updates_prefix = false) const;
 
+    // The prefix output_subject() puts before ".<id>" - no lock and no liveness check: both
+    // prefixes are fixed at construction. The publish hot path (worker_pool) builds
+    // "<prefix>.<id>" itself from this for ids search() just returned, which were live at match
+    // time by construction.
+    const std::string& output_prefix(bool use_updates_prefix = false) const noexcept {
+        return use_updates_prefix ? m_output_updates_prefix : m_output_prefix;
+    }
+
     // Stats
     std::size_t active_count() const;
 

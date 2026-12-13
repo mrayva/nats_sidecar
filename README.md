@@ -144,8 +144,10 @@ request to `stats_request_subject` (default `sidecar.stats`, configurable the sa
 logged at that instant - useful for polling stats from an external tool without scraping logs or
 waiting for the next `stats_interval_seconds` tick.
 
-`avg_fanout_us` is wall-clock time resolving output subjects and estimating publish size for a row
-that matched (`worker_pool.cpp`, between `matching_engine::search()` returning and the publish
+`avg_fanout_us` is wall-clock time estimating publish size and reserving publish capacity for a row
+that matched (output subjects are no longer resolved here - the publish coroutine writes
+`<prefix>.<id>` straight into each frame - so this is now near zero; figures in the history below
+predate that) (`worker_pool.cpp`, between `matching_engine::search()` returning and the publish
 coroutine being handed off) - only rows that actually reach the publish coroutine count, and
 deliberately *not* the coroutine itself (frame serialization is real CPU, but it's interleaved with
 `co_await write_raw()`/backpressure waits - timing the whole thing would mix real work with network

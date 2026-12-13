@@ -281,6 +281,44 @@ TEST(worker_pool, publishes_matched_message_via_connection) {
     EXPECT_NE(last_wire.find("PUB output.1 "), std::string::npos);
 }
 
+// The publish path builds each frame's subject in place ("<prefix>.<id>", see worker_pool.cpp's
+// append_pub_frame) instead of looking up a pre-formatted string - pin the exact bytes, not just
+// the subject's presence, including a multi-digit id and two matching subscriptions.
+TEST(worker_pool, published_frames_are_byte_exact) {
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    ASSERT_TRUE(subscriptions.restore(1234567, "value > 10", "client-1"));
+    ASSERT_TRUE(subscriptions.restore(8, "value > 20", "client-1"));
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::string all_wire;
+    conn->on_write_raw = [&](std::span<const char> data) -> asio::awaitable<nats_asio::status> {
+        all_wire.append(data.data(), data.size());
+        co_return nats_asio::status{};
+    };
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    auto payload = matching_payload(42);
+    std::string body(payload.begin(), payload.end());
+    ASSERT_TRUE(pool.enqueue(std::move(payload)));
+
+    ASSERT_TRUE(drive_until(
+        ioc, [&] { return pool.get_stats().published >= 2 || pool.get_stats().publish_failures > 0; },
+        std::chrono::seconds(2)));
+    pool.stop();
+
+    auto frame = [&](uint64_t id) {
+        return "PUB output." + std::to_string(id) + " " + std::to_string(body.size()) + "\r\n" +
+               body + "\r\n";
+    };
+    // Engines return matched ids in no guaranteed order.
+    EXPECT_TRUE(all_wire == frame(1234567) + frame(8) || all_wire == frame(8) + frame(1234567))
+        << all_wire;
+}
+
 // --- Source-routed output (config::output_stream_enabled) ---
 // A row sourced from a js-mode input connection (js_msg present) routes to the durable/updates
 // prefix instead of the always-on core/flush prefix, but ONLY when output_stream_enabled is

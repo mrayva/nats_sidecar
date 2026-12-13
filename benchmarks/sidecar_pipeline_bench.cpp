@@ -511,6 +511,22 @@ int main(int argc, char** argv) {
     std::printf("wall_clock=%.3fs  true_rows_per_sec=%.1f  avg_fanout_us=%.3f  avg_match_us=%.3f\n",
                seconds, rows_per_sec, avg_fanout_us, avg_match_us);
 
+    // Output side: `published` above is a snapshot taken the moment the workers finish - the I/O
+    // thread is usually still writing then, so it says nothing about publish throughput on its
+    // own. Wait for every spawned publish task to finish and report the total.
+    while (pool.get_stats().publish_inflight > 0) {
+        std::this_thread::yield();
+    }
+    auto t2 = std::chrono::steady_clock::now();
+    double drain_seconds = std::chrono::duration<double>(t2 - t0).count();
+    auto drained = pool.get_stats();
+    std::printf("drained: published=%llu publish_tasks_dropped=%llu publish_failures=%llu "
+                "wall_clock=%.3fs  published_frames_per_sec=%.1f\n",
+               (unsigned long long)drained.published,
+               (unsigned long long)drained.publish_tasks_dropped,
+               (unsigned long long)drained.publish_failures, drain_seconds,
+               drain_seconds > 0 ? static_cast<double>(drained.published) / drain_seconds : 0.0);
+
     pool.stop();
     work_guard.reset();
     ioc.stop();

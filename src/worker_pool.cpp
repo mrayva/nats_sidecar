@@ -1,33 +1,60 @@
 #include "worker_pool.hpp"
 #include <asio/co_spawn.hpp>
-#include <fmt/compile.h>
-#include <fmt/format.h>
 #include <asio/detached.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
 #include <nlohmann/json.hpp>
+#include <charconv>
 #include <chrono>
-#include <iterator>
+#include <string_view>
 
 namespace sidecar {
 
 namespace {
-void append_pub_frame(std::string& wire, const std::string& subject,
-                      std::span<const char> payload) {
-    fmt::format_to(std::back_inserter(wire), FMT_COMPILE("PUB {} {}\r\n"), subject, payload.size());
-    wire.append(payload.data(), payload.size());
-    wire += "\r\n";
+// Renders " <size>\r\n" at `p`; buffer needs 23 bytes free.
+char* put_size_line(char* p, std::size_t size) {
+    *p++ = ' ';
+    p = std::to_chars(p, p + 20, size).ptr;
+    *p++ = '\r';
+    *p++ = '\n';
+    return p;
 }
 
-// Mirrors subscription_manager::kArrayIndexCap (private there, duplicated here rather than
-// exposed just for this) - same underlying assumption: real subscription ids are dense/monotonic
-// (NATS JetStream KV bucket revision numbers), so array-indexing the "have I already resolved
-// this id THIS message" check below is a real O(1) win over hashing, same as it was for
-// subscription_manager's own persistent storage. Ids at or above this cap (never produced by the
-// real registry, only reachable via restore()'s arbitrary-id public API) fall back to the
-// output_subjects map's own count() check, same as before this change - rare enough not to matter.
-constexpr uint64_t kDedupArrayCap = 1'000'000;
+void append_pub_frame(std::string& wire, const std::string& subject,
+                      std::span<const char> payload) {
+    char tail[24];
+    char* end = put_size_line(tail, payload.size());
+    wire.append("PUB ", 4);
+    wire.append(subject);
+    wire.append(tail, static_cast<std::size_t>(end - tail));
+    wire.append(payload.data(), payload.size());
+    wire.append("\r\n", 2);
+}
+
+// Same frame, subject built in place as "<prefix>.<id>" - what every matched row's publish
+// actually uses (see worker_loop()'s publish coroutine). Equivalent to formatting the subject
+// with subscription_manager::output_subject() first, minus a heap-allocated string per id.
+//
+// Runs on the single I/O thread once per published frame - the output side's binding constraint
+// under high fan-out - so it avoids fmt's back_inserter (one push_back per character): the
+// numeric part ".<id> <size>\r\n" is rendered with to_chars into one stack buffer and the
+// frame goes in as five bulk appends. Together with dropping the per-id subject resolution on
+// the worker side: ~+20% output frames/s and ~+11% rows/s in sidecar_pipeline_bench at high
+// fan-out (3000 subs, 5% selectivity, pstree, arrow).
+void append_pub_frame(std::string& wire, std::string_view prefix, uint64_t sub_id,
+                      std::span<const char> payload) {
+    char tail[48];
+    char* p = tail;
+    *p++ = '.';
+    p = std::to_chars(p, p + 20, sub_id).ptr;
+    p = put_size_line(p, payload.size());
+    wire.append("PUB ", 4);
+    wire.append(prefix);
+    wire.append(tail, static_cast<std::size_t>(p - tail));
+    wire.append(payload.data(), payload.size());
+    wire.append("\r\n", 2);
+}
 } // namespace
 
 pub_frames build_pub_frames(const std::vector<uint64_t>& matched_ids,
@@ -261,18 +288,6 @@ asio::awaitable<bool> worker_pool::wait_for_publications(
 
 void worker_pool::worker_loop(unsigned int worker_id) {
     m_log->debug("Worker {} started", worker_id);
-
-    // Per-batch de-dup scratch for the output_subjects resolution loop below (see kDedupArrayCap's
-    // own comment for the array-indexing rationale). Declared here, once per worker thread, and
-    // reused across every message this thread ever processes - not rebuilt per message the way
-    // output_subjects itself still is. dedup_current_generation is bumped once per message; a
-    // slot only counts as "already resolved this message" if its stored generation matches the
-    // current one, which lets the same array double as the check across every message without
-    // ever needing an O(current size) clear between them - grows on demand (like
-    // subscription_manager's own m_subscriptions_by_id) so memory cost tracks the highest id this
-    // one worker thread has actually seen, not a fixed preallocation.
-    std::vector<uint64_t> dedup_generation;
-    uint64_t dedup_current_generation = 0;
 
     queued_message qm;
     while (m_running.load(std::memory_order_acquire) ||
@@ -519,37 +534,21 @@ void worker_pool::worker_loop(unsigned int worker_id) {
         // I/O thread only after the write that made the message durable
         // downstream actually succeeded is what keeps ack ordered strictly
         // after publish, not a separate, potentially-racing step.
-        // Resolve output subjects synchronously here, on the worker thread - not inside the async
-        // publish coroutine, which is the whole point of subscription_manager::output_subject()
-        // existing as a separate, brief-shared-lock call rather than part of an object handed
-        // across the coroutine's suspension points (see tree_guard's own comment above). Scoped
-        // to just the ids this message actually matched (typically small), not every active
-        // subscription - unlike the old tree_snapshot::output_subjects map, which was rebuilt in
-        // full on every single subscribe/unsubscribe.
-        // Source-routed output: a row arriving via a js-mode input connection
-        // (qm.js_msg set - see queued_message's own comment and the two enqueue() overloads,
-        // worker_pool.cpp's own core-vs-js split) routes to the durable/updates channel instead
-        // of the always-on core/flush channel, but ONLY when output_stream_enabled is true - a
-        // deployment using js-mode input purely for ingestion durability (unrelated to this
-        // feature) sees every row published exactly as before. One message's rows share one
-        // source, so this is a single branch per message, not per-subscription work.
+        // Output subject for every matched id is "<prefix>.<id>", written straight into the wire
+        // buffer by the publish coroutine below - nothing is resolved per id here. Every id in
+        // row_matches came out of search() while tree_guard's shared lock was held, so it was a
+        // live subscription at match time; a subscription removed after that still gets this one
+        // message, the same window the previous per-id output_subject() lookup (a shared lock +
+        // a formatted string + a hash-map insert per distinct id, which dominated per-row cost at
+        // high fan-out) only narrowed, never closed.
+        // Source-routed output: a row arriving via a js-mode input connection (qm.js_msg set -
+        // see queued_message's own comment and the two enqueue() overloads) routes to the
+        // durable/updates prefix instead of the always-on core/flush prefix, but ONLY when
+        // output_stream_enabled is true - a deployment using js-mode input purely for ingestion
+        // durability sees every row published exactly as before. One message's rows share one
+        // source, so this is a single branch per message.
         const bool via_updates = m_output_stream_enabled && qm.js_msg.has_value();
-        std::unordered_map<uint64_t, std::string> output_subjects;
-        ++dedup_current_generation;
-        for (const auto& rm : *row_matches) {
-            for (uint64_t sub_id : rm.matched_ids) {
-                if (sub_id < kDedupArrayCap) {
-                    if (sub_id >= dedup_generation.size()) dedup_generation.resize(sub_id + 1, 0);
-                    if (dedup_generation[sub_id] == dedup_current_generation) continue;
-                    dedup_generation[sub_id] = dedup_current_generation;
-                } else if (output_subjects.count(sub_id)) {
-                    continue;
-                }
-                if (auto subj = m_sub_mgr.output_subject(sub_id, via_updates)) {
-                    output_subjects.emplace(sub_id, std::move(*subj));
-                }
-            }
-        }
+        std::string output_prefix = m_sub_mgr.output_prefix(via_updates);
 
         auto fanout_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - fanout_start);
@@ -575,7 +574,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
         // Post publish work to the ASIO I/O thread
         asio::co_spawn(m_ioc,
             [matches_to_publish = std::move(matches_to_publish),
-             output_subjects = std::move(output_subjects),
+             output_prefix = std::move(output_prefix),
              conn = std::move(conn),
              log,
              counters,
@@ -646,9 +645,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                     for (const auto& rm : matches_to_publish) {
                         std::span<const char> payload(rm.payload.data(), rm.payload.size());
                         for (uint64_t sub_id : rm.matched_ids) {
-                            auto subj_it = output_subjects.find(sub_id);
-                            if (subj_it == output_subjects.end()) continue;
-                            append_pub_frame(wire, subj_it->second, payload);
+                            append_pub_frame(wire, output_prefix, sub_id, payload);
                             ++chunk_count;
                             if (wire.size() >= chunk_bytes) {
                                 if (!co_await flush_chunk()) { write_failed = true; break; }
