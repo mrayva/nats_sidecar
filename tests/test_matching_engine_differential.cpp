@@ -176,6 +176,27 @@ std::vector<diff_case> differential_cases() {
         {"is_not_null_true",  "name is not null", {.name = std::string("AAPL")}, true},
         {"is_not_null_false", "name is not null", {}, false},
 
+        // --- negation over an ABSENT attribute ---
+        // A negated condition on a missing attribute never matches, on every engine (a-tree's
+        // native three-valued semantics; pstree's negation push-down; be-tree via
+        // align_betree_negation() - see betree_negation.hpp). be-tree alone used to say true.
+        {"not_gt_absent",       "not (count > 10)",              {}, false},
+        {"not_eq_absent",       "not (count = 42)",              {}, false},
+        {"not_flag_absent",     "not flag",                      {}, false},
+        {"not_in_paren_absent", "not (count in (1, 2, 3))",      {}, false},
+        {"not_str_eq_absent",   "not (name = \"AAPL\")",        {}, false},
+        {"ne_absent",           "count <> 42",                   {}, false},
+        {"not_in_absent",       "count not in (1, 2, 3)",        {}, false},
+        {"not_and_one_absent",  "not (count > 10 and amount > 1.0)", {.count = 20}, false},
+        {"not_and_other_false", "not (count > 10 and amount > 1.0)", {.count = 5}, true},
+        {"not_or_one_absent",   "not (count > 10 or amount > 1.0)",  {.count = 5}, false},
+        {"not_or_all_present",  "not (count > 10 or amount > 1.0)",  {.count = 5, .amount = 0.5}, true},
+        {"not_not_absent",      "not not (count > 10)",          {}, false},
+        {"not_is_null_present", "not (name is null)",            {.name = std::string("A")}, true},
+        {"not_is_null_absent",  "not (name is null)",            {}, false},
+        {"not_one_of_absent",   "not (tags one of (\"x\"))",     {}, false, false},
+        {"not_one_of_present",  "not (tags one of (\"x\"))",     {.tags = std::vector<std::string>{"z"}}, true, false},
+
         // --- is empty (list attribute) ---
         {"is_empty_true",  "tags is empty", {.tags = std::vector<std::string>{}}, true, false},
         {"is_empty_false", "tags is empty", {.tags = std::vector<std::string>{"a"}}, false, false},

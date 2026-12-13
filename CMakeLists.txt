@@ -158,6 +158,7 @@ include(cmake/BuildPSTree.cmake)
 
 # --- sidecar library (shared between executable and tests) ---
 add_library(sidecar_lib STATIC
+    src/betree_negation.cpp
     src/cli.cpp
     src/config.cpp
     src/dialect.cpp

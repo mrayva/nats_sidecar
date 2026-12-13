@@ -1,4 +1,5 @@
 #include "matching_engine.hpp"
+#include "betree_negation.hpp"
 #include "dialect.hpp"
 #include "pstree_dialect.hpp"
 #include <atree.hpp>
@@ -430,6 +431,9 @@ public:
         std::string rewritten;
         try {
             rewritten = translate_to_betree_dialect(expression);
+            // Make `not` over an absent attribute false, as on a-tree and pstree - see
+            // betree_negation.hpp.
+            rewritten = align_betree_negation(rewritten);
         } catch (const std::exception& e) {
             throw matching_engine_error(e.what());
         }

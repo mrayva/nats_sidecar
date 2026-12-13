@@ -132,3 +132,58 @@ TEST(dialect_atree, does_not_reject_all_of_not_followed_by_parenthesized_list) {
     // all (e.g. two coincidental identifiers) - pass through unchanged.
     EXPECT_EQ(sidecar::translate_to_atree_dialect("tags all of thing"), "tags all of thing");
 }
+
+// --- align_betree_negation (betree_negation.hpp) ---
+
+#include "betree_negation.hpp"
+
+TEST(betree_negation, expressions_without_not_are_untouched) {
+    for (const char* e : {"price > 100.0 and active", "x <> 5", "x not in (1, 2)",
+                          "name is not null", "a = 1 or b = 2"}) {
+        EXPECT_EQ(sidecar::align_betree_negation(e), e);
+    }
+}
+
+TEST(betree_negation, negated_atom_is_guarded_by_presence) {
+    EXPECT_EQ(sidecar::align_betree_negation("not (x > 10)"),
+              "(x is not null and not (x > 10))");
+    EXPECT_EQ(sidecar::align_betree_negation("not flag"), "(flag is not null and not flag)");
+    EXPECT_EQ(sidecar::align_betree_negation("not (x in (1, 2))"),
+              "(x is not null and not (x in (1, 2)))");
+}
+
+TEST(betree_negation, negation_is_pushed_through_and_or) {
+    EXPECT_EQ(sidecar::align_betree_negation("not (a > 1 and b = 2)"),
+              "((a is not null and not (a > 1)) or (b is not null and not (b = 2)))");
+    EXPECT_EQ(sidecar::align_betree_negation("not (a > 1 or not b = 2)"),
+              "((a is not null and not (a > 1)) and b = 2)");
+    EXPECT_EQ(sidecar::align_betree_negation("not not a > 1"), "a > 1");
+}
+
+TEST(betree_negation, presence_tests_and_literals_just_flip) {
+    EXPECT_EQ(sidecar::align_betree_negation("not (x is null)"), "x is not null");
+    EXPECT_EQ(sidecar::align_betree_negation("not (x is not null)"), "x is null");
+    EXPECT_EQ(sidecar::align_betree_negation("not (x > 1 or false)"),
+              "(true and (x is not null and not (x > 1)))"); // parser puts the literal first
+}
+
+TEST(betree_negation, literals_round_trip) {
+    EXPECT_EQ(sidecar::align_betree_negation("not (s = \"a\\\"b\")"),
+              "(s is not null and not (s = \"a\\\"b\"))");
+    EXPECT_EQ(sidecar::align_betree_negation("not (s = 'say \"hi\"')"),
+              "(s is not null and not (s = 'say \"hi\"'))");
+    EXPECT_EQ(sidecar::align_betree_negation("not (f < 0.1)"),
+              "(f is not null and not (f < 0.1))");
+    EXPECT_EQ(sidecar::align_betree_negation("not (f < -2.)"),
+              "(f is not null and not (f < -2.0))");
+    EXPECT_EQ(sidecar::align_betree_negation("not (i = -42)"),
+              "(i is not null and not (i = -42))");
+    EXPECT_EQ(sidecar::align_betree_negation("not (t one of (\"x\", \"y\"))"),
+              "(t is not null and not (t one of (\"x\", \"y\")))");
+}
+
+TEST(betree_negation, unparseable_or_unsupported_input_is_left_alone) {
+    EXPECT_EQ(sidecar::align_betree_negation("not a valid !! expr"), "not a valid !! expr");
+    const char* geo = "not geo_within_radius(100.0, 100.0, 10.0)";
+    EXPECT_EQ(sidecar::align_betree_negation(geo), geo);
+}
