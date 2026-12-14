@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "schema_generator.hpp"
 #include "sidecar.hpp"
+#include "tls_config.hpp"
 #include <nats_asio/nats_asio.hpp>
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
@@ -118,15 +119,15 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     nats_cfg.address = cfg.nats_address;
     nats_cfg.port = cfg.nats_port;
 
-    // SSL config
+    // TLS: the options are file paths; make_ssl_config reads them. (They used to be passed to
+    // nats_asio as if they were the PEM contents, so TLS could never work, and TLS was only
+    // enabled when a client certificate was given.)
     std::optional<nats_asio::ssl_config> ssl_conf;
-    if (!cfg.tls_cert.empty()) {
-        nats_asio::ssl_config sc;
-        sc.cert = cfg.tls_cert;
-        sc.key  = cfg.tls_key;
-        sc.ca   = cfg.tls_ca;
-        sc.verify = true;
-        ssl_conf = sc;
+    try {
+        ssl_conf = sidecar::make_ssl_config(cfg);
+    } catch (const sidecar::tls_config_error& e) {
+        console->error("{}", e.what());
+        return 1;
     }
 
     // Callbacks

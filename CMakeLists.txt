@@ -169,6 +169,7 @@ add_library(sidecar_lib STATIC
     src/subscription_manager.cpp
     src/subscription_registry.cpp
     src/lease_manager.cpp
+    src/tls_config.cpp
     src/worker_pool.cpp
     src/sidecar.cpp
 )
@@ -235,6 +236,7 @@ if(SIDECAR_BUILD_TESTS)
         tests/test_sidecar_lifecycle.cpp
         tests/test_subscription_manager.cpp
         tests/test_subscription_registry.cpp
+        tests/test_tls_config.cpp
         tests/test_worker_pool.cpp
     )
     target_link_libraries(sidecar_test

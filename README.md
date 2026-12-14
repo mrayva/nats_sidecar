@@ -100,9 +100,9 @@ the legacy single-connection config shape - they're rejected if the config file 
 | `--input-queue-max-bytes N` | Maximum queued input bytes |
 | `--publish-max-inflight N` | Maximum in-flight publication tasks |
 | `--publish-backpressure-timeout-ms MS` | NATS output backpressure timeout |
-| `--tls-cert PATH` | TLS certificate path |
-| `--tls-key PATH` | TLS key path |
-| `--tls-ca PATH` | TLS CA certificate path |
+| `--tls-cert PATH` | TLS client certificate (PEM file); needs `--tls-key` |
+| `--tls-key PATH` | TLS client key (PEM file); needs `--tls-cert` |
+| `--tls-ca PATH` | CA (PEM file) to verify the server with; any one of the three TLS options turns TLS on, and without `--tls-ca` the system trust store is used. The server certificate must match `--address` |
 | `--stats-interval SECS` | Stats log interval in seconds |
 | `--stats-format FORMAT` | Stats log format: `text` (default), `json`, or `both` - see "Stats output" below |
 | `--log-level LEVEL` | Log level (`debug`, `info`, `warn`, `error`) |
