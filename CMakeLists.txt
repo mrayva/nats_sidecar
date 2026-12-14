@@ -114,7 +114,7 @@ include(FetchContent)
 FetchContent_Declare(
     nats_asio
     GIT_REPOSITORY https://github.com/mrayva/nats_asio.git
-    GIT_TAG        891c4b6f07dd6dd8112cbe7d3f9a6205fd51547e
+    GIT_TAG        c01c1cac39ba3ec8c8638da883a417ec439c01ba
     SYSTEM
 )
 # Disable nats_asio's own samples/tests - we only need the library
