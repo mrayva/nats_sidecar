@@ -59,7 +59,8 @@ asio::awaitable<void> lease_manager::get_leases(const std::vector<std::string>& 
             [this, &keys, &on_result, &next, &running, &all_done]() -> asio::awaitable<void> {
                 while (next < keys.size()) {
                     const std::size_t i = next++;
-                    auto [entry, status] = co_await get_lease(keys[i]);
+                    auto entry_result = co_await get_lease(keys[i]);
+                    auto& [entry, status] = entry_result;
                     try {
                         on_result(i, entry, status);
                     } catch (const std::exception& e) {
@@ -115,7 +116,8 @@ asio::awaitable<bool> lease_manager::ensure_bucket() {
 
     const std::string stream_name = "KV_" + m_bucket;
     const std::string info_subject = "$JS.API.STREAM.INFO." + stream_name;
-    auto [info_reply, info_status] = co_await request_plain(info_subject, "{}", timeout);
+    auto info_reply_result = co_await request_plain(info_subject, "{}", timeout);
+    auto& [info_reply, info_status] = info_reply_result;
 
     if (info_status.failed()) {
         m_log->error("lease_manager: failed to inspect KV bucket '{}': {}",
@@ -189,8 +191,9 @@ asio::awaitable<bool> lease_manager::create_bucket(const std::string& stream_nam
         {"deny_delete", true},
         {"allow_direct", true}
     };
-    auto [create_reply, create_status] = co_await request_plain(
+    auto create_reply_result = co_await request_plain(
         "$JS.API.STREAM.CREATE." + stream_name, stream_config.dump(), timeout);
+    auto& [create_reply, create_status] = create_reply_result;
     if (create_status.failed()) {
         m_log->error("lease_manager: failed to create KV bucket '{}': {}",
                      m_bucket, create_status.error());
@@ -231,9 +234,10 @@ asio::awaitable<bool> lease_manager::persist_lease(
     // its reply has been overtaken (see m_leases). Tracked even if the put then fails: the next
     // reconcile pass resolves an untracked-in-KV lease the normal way.
     begin_write(key);
-    auto [revision, status] = co_await m_conn->kv_put(
+    auto revision_result = co_await m_conn->kv_put(
         m_bucket, key, std::span<const char>(value.data(), value.size()),
         std::chrono::seconds(5));
+    auto& [revision, status] = revision_result;
     if (status.failed()) {
         m_log->error("lease_manager: failed to persist lease '{}': {}",
                      key, status.error());
@@ -254,8 +258,9 @@ asio::awaitable<lease_delete_result> lease_manager::delete_lease(
     uint64_t subscription_id, const std::string& client_id) {
     const std::string key = make_lease_key(subscription_id, client_id);
     const uint64_t seq = begin_write(key);
-    auto [revision, status] = co_await m_conn->kv_delete(
+    auto revision_result2 = co_await m_conn->kv_delete(
         m_bucket, key, std::chrono::seconds(5));
+    auto& [revision, status] = revision_result2;
 
     // A persist_lease() for this key issued while the delete was in flight went out after it, so
     // KV holds the lease again: report that instead of "deleted", and keep tracking it.
@@ -298,7 +303,8 @@ asio::awaitable<lease_delete_result> lease_manager::delete_lease(
 }
 
 asio::awaitable<bool> lease_manager::restore_leases() {
-    auto [keys, keys_status] = co_await list_lease_keys();
+    auto keys_result = co_await list_lease_keys();
+    auto& [keys, keys_status] = keys_result;
     if (keys_status.failed()) {
         m_log->error("lease_manager: failed to list leases: {}", keys_status.error());
         co_return false;

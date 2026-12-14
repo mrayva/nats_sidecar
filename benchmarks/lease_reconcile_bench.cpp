@@ -94,7 +94,8 @@ asio::awaitable<void> run(asio::io_context& ioc, nats_asio::iconnection_sptr con
         for (const auto& k : keys) {
             asio::co_spawn(ioc,
                 [&, k]() -> asio::awaitable<void> {
-                    auto [e, st] = co_await conn->kv_get(bucket, k, std::chrono::seconds(30));
+                    auto e_result = co_await conn->kv_get(bucket, k, std::chrono::seconds(30));
+                    auto& [e, st] = e_result;
                     if (!st.failed()) ++found;
                     if (--remaining == 0) done.cancel();
                 },

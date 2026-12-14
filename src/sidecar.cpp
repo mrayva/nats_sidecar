@@ -87,7 +87,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     }
 
     // Subscribe to subscription control subject (request/reply)
-    auto [sub_ctrl, sub_ctrl_status] = co_await m_conn->subscribe(
+    auto sub_ctrl_result = co_await m_conn->subscribe(
         m_cfg.subscribe_subject,
         [this](auto subject, auto reply_to, auto payload) -> asio::awaitable<void> {
             std::string subject_copy(subject);
@@ -102,6 +102,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
             co_return;
         }
     );
+    auto& [sub_ctrl, sub_ctrl_status] = sub_ctrl_result;
 
     if (sub_ctrl_status.failed()) {
         m_log->error("Failed to subscribe to control subject '{}': {}",
@@ -113,7 +114,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     m_log->info("Listening for subscription requests on '{}'", m_cfg.subscribe_subject);
 
     // Subscribe to unsubscribe control subject
-    auto [unsub_ctrl, unsub_ctrl_status] = co_await m_conn->subscribe(
+    auto unsub_ctrl_result = co_await m_conn->subscribe(
         m_cfg.unsubscribe_subject,
         [this](auto subject, auto reply_to, auto payload) -> asio::awaitable<void> {
             std::string subject_copy(subject);
@@ -128,6 +129,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
             co_return;
         }
     );
+    auto& [unsub_ctrl, unsub_ctrl_status] = unsub_ctrl_result;
 
     if (unsub_ctrl_status.failed()) {
         m_log->error("Failed to subscribe to unsubscribe subject '{}': {}",
@@ -139,7 +141,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     m_log->info("Listening for unsubscribe requests on '{}'", m_cfg.unsubscribe_subject);
 
     // Subscribe to on-demand stats-request subject (request/reply)
-    auto [stats_ctrl, stats_ctrl_status] = co_await m_conn->subscribe(
+    auto stats_ctrl_result = co_await m_conn->subscribe(
         m_cfg.stats_request_subject,
         [this](auto subject, auto reply_to, auto payload) -> asio::awaitable<void> {
             std::string subject_copy(subject);
@@ -154,6 +156,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
             co_return;
         }
     );
+    auto& [stats_ctrl, stats_ctrl_status] = stats_ctrl_result;
 
     if (stats_ctrl_status.failed()) {
         m_log->error("Failed to subscribe to stats-request subject '{}': {}",
@@ -165,7 +168,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     m_log->info("Listening for stats requests on '{}'", m_cfg.stats_request_subject);
 
     // Subscribe to on-demand subscription-listing subject (request/reply)
-    auto [list_subs_ctrl, list_subs_ctrl_status] = co_await m_conn->subscribe(
+    auto list_subs_ctrl_result = co_await m_conn->subscribe(
         m_cfg.list_subscriptions_subject,
         [this](auto subject, auto reply_to, auto payload) -> asio::awaitable<void> {
             std::string subject_copy(subject);
@@ -180,6 +183,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
             co_return;
         }
     );
+    auto& [list_subs_ctrl, list_subs_ctrl_status] = list_subs_ctrl_result;
 
     if (list_subs_ctrl_status.failed()) {
         m_log->error("Failed to subscribe to list-subscriptions subject '{}': {}",
@@ -239,13 +243,14 @@ asio::awaitable<bool> sidecar_engine::subscribe_to_inputs(input_connection conn)
     }
 
     for (const auto& subject : conn.subjects) {
-        auto [data_sub, data_status] = co_await m_conn->subscribe(
+        auto data_sub_result = co_await m_conn->subscribe(
             subject,
             [this, columnar = conn.columnar](auto sub, auto reply_to, auto payload) {
                 return on_data_message(sub, reply_to, payload, columnar);
             },
             data_opts
         );
+        auto& [data_sub, data_status] = data_sub_result;
 
         if (data_status.failed()) {
             m_log->error("Failed to subscribe to input subject '{}' (connection '{}'): {}",
@@ -287,10 +292,11 @@ asio::awaitable<bool> sidecar_engine::ensure_input_stream(input_connection conn)
 
     const std::string info_subject = "$JS.API.STREAM.INFO." + conn.stream;
     const std::string empty_payload = "{}";
-    auto [info_reply, info_status] = co_await m_conn->request(
+    auto info_reply_result = co_await m_conn->request(
         info_subject,
         std::span<const char>(empty_payload.data(), empty_payload.size()),
         timeout);
+    auto& [info_reply, info_status] = info_reply_result;
 
     if (info_status.failed()) {
         m_log->error("Failed to inspect input stream '{}' (connection '{}'): {}",
@@ -372,9 +378,10 @@ asio::awaitable<bool> sidecar_engine::create_input_stream(
         {"num_replicas", 1}
     };
     std::string payload_str = stream_config.dump();
-    auto [create_reply, create_status] = co_await m_conn->request(
+    auto create_reply_result = co_await m_conn->request(
         "$JS.API.STREAM.CREATE." + conn.stream,
         std::span<const char>(payload_str.data(), payload_str.size()), timeout);
+    auto& [create_reply, create_status] = create_reply_result;
     if (create_status.failed()) {
         m_log->error("Failed to create input stream '{}' (connection '{}'): {}",
                      conn.stream, conn.name, create_status.error());
@@ -405,10 +412,11 @@ asio::awaitable<bool> sidecar_engine::ensure_output_stream() {
 
     const std::string info_subject = "$JS.API.STREAM.INFO." + m_cfg.output_stream_name;
     const std::string empty_payload = "{}";
-    auto [info_reply, info_status] = co_await m_conn->request(
+    auto info_reply_result2 = co_await m_conn->request(
         info_subject,
         std::span<const char>(empty_payload.data(), empty_payload.size()),
         timeout);
+    auto& [info_reply, info_status] = info_reply_result2;
 
     if (info_status.failed()) {
         m_log->error("Failed to inspect output stream '{}': {}",
@@ -487,9 +495,10 @@ asio::awaitable<bool> sidecar_engine::create_output_stream(std::chrono::millisec
         {"num_replicas", 1}
     };
     std::string payload_str = stream_config.dump();
-    auto [create_reply, create_status] = co_await m_conn->request(
+    auto create_reply_result2 = co_await m_conn->request(
         "$JS.API.STREAM.CREATE." + m_cfg.output_stream_name,
         std::span<const char>(payload_str.data(), payload_str.size()), timeout);
+    auto& [create_reply, create_status] = create_reply_result2;
     if (create_status.failed()) {
         m_log->error("Failed to create output stream '{}': {}",
                      m_cfg.output_stream_name, create_status.error());
@@ -538,12 +547,13 @@ asio::awaitable<nats_asio::ijs_subscription_sptr> sidecar_engine::subscribe_to_i
     // so every callback for this connection resolves ack/nak/term against
     // this connection's own subscription, never a shared/ambiguous one.
     auto self_sub = std::make_shared<nats_asio::ijs_subscription_sptr>();
-    auto [js_sub, js_status] = co_await m_conn->js_subscribe(
+    auto js_sub_result = co_await m_conn->js_subscribe(
         js_cfg,
         [this, self_sub, columnar = conn.columnar](
             nats_asio::ijs_subscription& /*sub*/, const nats_asio::js_message& msg) {
             return on_js_data_message(*self_sub, msg, columnar);
         });
+    auto& [js_sub, js_status] = js_sub_result;
 
     if (js_status.failed()) {
         m_log->error(
@@ -650,7 +660,8 @@ asio::awaitable<void> sidecar_engine::on_subscribe_request(
             // reach it - otherwise every typo'd/junk expression permanently consumes a registry
             // entry and id. Throws matching_engine_error -> "Invalid expression" reply below.
             m_sub_mgr.validate_expression(expression);
-            auto [id, reg_status] = co_await m_registry->resolve_id(expression);
+            auto id_result = co_await m_registry->resolve_id(expression);
+            auto& [id, reg_status] = id_result;
             if (reg_status.failed()) {
                 throw std::runtime_error(
                     "failed to resolve subscription id: " + reg_status.error());

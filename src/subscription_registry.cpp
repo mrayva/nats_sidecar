@@ -37,9 +37,10 @@ asio::awaitable<bool> subscription_registry::ensure_bucket() {
     const std::string stream_name = "KV_" + m_bucket;
     const std::string info_subject = "$JS.API.STREAM.INFO." + stream_name;
     const std::string empty_payload = "{}";
-    auto [info_reply, info_status] = co_await m_conn->request(
+    auto info_reply_result = co_await m_conn->request(
         info_subject, std::span<const char>(empty_payload.data(), empty_payload.size()),
         timeout);
+    auto& [info_reply, info_status] = info_reply_result;
 
     if (info_status.failed()) {
         m_log->error("subscription_registry: failed to inspect KV bucket '{}': {}",
@@ -118,9 +119,10 @@ asio::awaitable<bool> subscription_registry::create_bucket(std::chrono::millisec
         {"allow_direct", true}
     };
     std::string payload_str = stream_config.dump();
-    auto [create_reply, create_status] = co_await m_conn->request(
+    auto create_reply_result = co_await m_conn->request(
         "$JS.API.STREAM.CREATE." + stream_name,
         std::span<const char>(payload_str.data(), payload_str.size()), timeout);
+    auto& [create_reply, create_status] = create_reply_result;
     if (create_status.failed()) {
         m_log->error("subscription_registry: failed to create KV bucket '{}': {}",
                      m_bucket, create_status.error());
@@ -151,8 +153,9 @@ asio::awaitable<std::pair<uint64_t, nats_asio::status>> subscription_registry::r
     nlohmann::json value = {{"expression", expression}};
     const std::string value_str = value.dump();
 
-    auto [revision, create_status] = co_await m_conn->kv_create(
+    auto revision_result = co_await m_conn->kv_create(
         m_bucket, key, std::span<const char>(value_str.data(), value_str.size()), timeout);
+    auto& [revision, create_status] = revision_result;
     if (!create_status.failed()) {
         if (revision == 0) {
             m_log->error("subscription_registry: created entry for '{}' without a revision",
@@ -183,7 +186,8 @@ asio::awaitable<std::pair<uint64_t, nats_asio::status>> subscription_registry::r
     // Nothing ever writes to this key again after its one creation (entries
     // are permanent), so its revision is still exactly the winning create's
     // revision.
-    auto [entry, get_status] = co_await m_conn->kv_get(m_bucket, key, timeout);
+    auto entry_result = co_await m_conn->kv_get(m_bucket, key, timeout);
+    auto& [entry, get_status] = entry_result;
     if (get_status.failed()) {
         m_log->error("subscription_registry: failed to read existing entry for '{}': {}",
                      expression, get_status.error());
@@ -203,7 +207,8 @@ asio::awaitable<std::pair<uint64_t, nats_asio::status>> subscription_registry::r
             // rather than genuine data corruption in the KV store itself -
             // narrows which layer (nats_asio's request/reply plumbing vs.
             // real storage corruption) is actually at fault.
-            auto [retry_entry, retry_status] = co_await m_conn->kv_get(m_bucket, key, timeout);
+            auto retry_entry_result = co_await m_conn->kv_get(m_bucket, key, timeout);
+            auto& [retry_entry, retry_status] = retry_entry_result;
             std::string retry_expression = "<retry-failed>";
             if (!retry_status.failed()) {
                 try {
