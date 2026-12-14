@@ -77,7 +77,8 @@ pub_frames build_pub_frames(const std::vector<uint64_t>& matched_ids,
 
 std::string build_stats_json(uint64_t received, const worker_pool::stats& ws,
                               std::size_t subscriptions, double avg_fanout_us,
-                              double avg_match_us) {
+                              double avg_match_us,
+                              const nats_link_status::snapshot* nats) {
     nlohmann::json j = {
         {"received", received},
         {"processed", ws.processed},
@@ -94,6 +95,7 @@ std::string build_stats_json(uint64_t received, const worker_pool::stats& ws,
         {"avg_fanout_us", avg_fanout_us},
         {"avg_match_us", avg_match_us}
     };
+    if (nats) j["nats"] = to_json(*nats);
     return j.dump();
 }
 

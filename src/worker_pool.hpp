@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "event_bridge.hpp"
+#include "nats_link_status.hpp"
 #include "subscription_manager.hpp"
 #include <nats_asio/nats_asio.hpp>
 #include <asio/io_context.hpp>
@@ -254,8 +255,10 @@ private:
 // exact output is directly testable without capturing spdlog output. Only emitted when
 // config::stats_format is "json" or "both" (see stats_loop()), under a distinct "stats_json:"
 // log prefix so it can never collide with a "stats:"-matching grep.
+// With `nats`, the NATS connection state is added as a "nats" object (see nats_link_status.hpp).
 std::string build_stats_json(uint64_t received, const worker_pool::stats& ws,
                               std::size_t subscriptions, double avg_fanout_us,
-                              double avg_match_us);
+                              double avg_match_us,
+                              const nats_link_status::snapshot* nats = nullptr);
 
 } // namespace sidecar

@@ -218,6 +218,19 @@ def test_cluster_failover(args, temp: Path, logs: list) -> None:
                                        lambda c: subscribe(c, "cluster-client-2")),
                        30, "subscribe after the failover")
         assert_matches_flow(client_ports[2], second)
+
+        # The stats report the failover: connected, to another node, one reconnect, and the
+        # disconnect from node 1 counted.
+        stats = retry(lambda: attempt(client_ports[2],
+                                      lambda c: c.request("sidecar.stats", {}, timeout=3)),
+                      10, "stats after the failover")
+        link = stats.get("nats")
+        if not link:
+            raise AssertionError(f"stats carry no NATS connection state: {stats}")
+        old_server = f"127.0.0.1:{client_ports[0]}"
+        if (not link["connected"] or link["server"] == old_server or link["reconnects"] != 1
+                or link["disconnects"] != 1):
+            raise AssertionError(f"stats don't show the failover from {old_server}: {link}")
         print("cluster failover: ok")
     finally:
         if client is not None:

@@ -24,8 +24,11 @@ struct sidecar_engine_test_access;
 
 class sidecar_engine {
 public:
+    // `nats_link`, if given, is the NATS connection state reported with the stats (main.cpp
+    // feeds it from the connection callbacks).
     sidecar_engine(asio::io_context& ioc, const config& cfg,
-                   std::shared_ptr<spdlog::logger> log);
+                   std::shared_ptr<spdlog::logger> log,
+                   std::shared_ptr<const nats_link_status> nats_link = nullptr);
 
     // Called once the NATS connection is established.
     // Sets up subscriptions (input + control) and starts the lease manager.
@@ -141,6 +144,7 @@ private:
     asio::io_context& m_ioc;
     config m_cfg;
     std::shared_ptr<spdlog::logger> m_log;
+    std::shared_ptr<const nats_link_status> m_nats_link;
 
     nats_asio::iconnection_sptr m_conn;
     std::vector<nats_asio::isubscription_sptr> m_data_subs;

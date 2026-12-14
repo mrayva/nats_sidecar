@@ -120,7 +120,8 @@ single spdlog-formatted line, e.g.:
 ```
 stats: received=230276 processed=230276 matched=5514544 published=5514544 match_failures=0
 publish_failures=0 input_dropped=0 publish_tasks_dropped=0 subscriptions=1 queue_depth=0
-queue_bytes=0 publish_inflight=0 avg_fanout_us=0.05 avg_match_us=0.58
+queue_bytes=0 publish_inflight=0 avg_fanout_us=0.05 avg_match_us=0.58 nats_connected=true
+nats_server=10.0.0.12:4222 nats_reconnects=1 nats_errors=3
 ```
 
 Set `stats_format: json` (or `--stats-format json`) to instead emit the same fields as a single
@@ -131,7 +132,9 @@ already `grep`-ing for the text line):
 stats_json: {"avg_fanout_us":0.05,"avg_match_us":0.58,"input_dropped":0,"match_failures":0,
 "matched":5514544,"processed":230276,"publish_failures":0,"publish_inflight":0,
 "publish_tasks_dropped":0,"published":5514544,"queue_bytes":0,"queue_depth":0,
-"received":230276,"subscriptions":1}
+"received":230276,"subscriptions":1,"nats":{"connected":true,"server":"10.0.0.12:4222",
+"connects":2,"reconnects":1,"disconnects":1,"errors":3,
+"last_error":"connection lost: closed by the server","last_error_age_s":42.7,"state_age_s":42.6}}
 ```
 
 `stats_format: both` emits both lines every interval. An unrecognized value silently falls back to
@@ -145,6 +148,24 @@ request to `stats_request_subject` (default `sidecar.stats`, configurable the sa
 `subscribe_subject`/`unsubscribe_subject`) and the reply is exactly what `stats_json:` would have
 logged at that instant - useful for polling stats from an external tool without scraping logs or
 waiting for the next `stats_interval_seconds` tick.
+
+The `nats` object (and the `nats_*` fields of the text line) is the state of the sidecar's NATS
+connection, for monitoring and health checks:
+
+| Field | Meaning |
+|-------|---------|
+| `connected` | Connected to a NATS server right now |
+| `server` | The server it is connected to, or was last connected to while disconnected (`-` in the text line before the first connection) |
+| `connects` / `reconnects` | Successful connections, the first one included / not included |
+| `disconnects` | Connections lost |
+| `errors` | Connection errors: failed or rejected connection attempts (e.g. `Authorization Violation`), lost connections, a server entering lame duck mode, ... |
+| `last_error`, `last_error_age_s` | The latest of those errors and how many seconds ago it happened; `null` if none yet |
+| `state_age_s` | Seconds since the last connect or disconnect; `null` before the first |
+
+Things worth alerting on: `connected` false for longer than a reconnect normally takes (only the
+periodic log line shows that, since the `sidecar.stats` request needs a connection), `errors`
+climbing while `connects` stays put (every attempt failing, e.g. rejected credentials), and
+`reconnects` climbing steadily (the sidecar keeps losing its server).
 
 `avg_fanout_us` is wall-clock time estimating publish size and reserving publish capacity for a row
 that matched (output subjects are no longer resolved here - the publish coroutine writes

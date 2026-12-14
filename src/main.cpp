@@ -108,9 +108,11 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     });
 
     // Build the sidecar engine
+    // The NATS connection state, reported with the stats; fed by the callbacks below.
+    auto nats_link = std::make_shared<sidecar::nats_link_status>();
     std::shared_ptr<sidecar::sidecar_engine> engine;
     try {
-        engine = std::make_shared<sidecar::sidecar_engine>(ioc, cfg, console);
+        engine = std::make_shared<sidecar::sidecar_engine>(ioc, cfg, console, nats_link);
     } catch (const sidecar::matching_engine_error& e) {
         console->error("Failed to initialize sidecar engine: {}", e.what());
         return 1;
@@ -140,18 +142,21 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     }
 
     // Callbacks
-    auto on_connected = [engine, console](nats_asio::iconnection& c) -> asio::awaitable<void> {
+    auto on_connected = [engine, console, nats_link](nats_asio::iconnection& c) -> asio::awaitable<void> {
         console->info("Connected to NATS at {}", c.connected_server());
+        nats_link->connected(c.connected_server());
         co_return;
     };
 
-    auto on_disconnected = [console](nats_asio::iconnection& /*c*/) -> asio::awaitable<void> {
+    auto on_disconnected = [console, nats_link](nats_asio::iconnection& /*c*/) -> asio::awaitable<void> {
         console->warn("Disconnected from NATS");
+        nats_link->disconnected();
         co_return;
     };
 
-    auto on_error = [console](nats_asio::iconnection& /*c*/, std::string_view err) -> asio::awaitable<void> {
+    auto on_error = [console, nats_link](nats_asio::iconnection& /*c*/, std::string_view err) -> asio::awaitable<void> {
         console->error("NATS connection error: {}", err);
+        nats_link->error(err);
         co_return;
     };
 

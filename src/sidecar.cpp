@@ -10,8 +10,9 @@
 namespace sidecar {
 
 sidecar_engine::sidecar_engine(asio::io_context& ioc, const config& cfg,
-                               std::shared_ptr<spdlog::logger> log)
-    : m_ioc(ioc), m_cfg(cfg), m_log(std::move(log)),
+                               std::shared_ptr<spdlog::logger> log,
+                               std::shared_ptr<const nats_link_status> nats_link)
+    : m_ioc(ioc), m_cfg(cfg), m_log(std::move(log)), m_nats_link(std::move(nats_link)),
       m_sub_mgr(cfg.attributes, cfg.output_prefix, m_log, cfg.engine, cfg.output_updates_prefix),
       m_schema(cfg.attributes)
 {}
@@ -803,12 +804,14 @@ asio::awaitable<void> sidecar_engine::stats_loop() {
         // never collide with a "stats:"-matching grep, matching set_log_level()'s own silent-
         // fallback-to-default convention for an unrecognized value (main.cpp) rather than
         // throwing on a typo.
+        std::optional<nats_link_status::snapshot> nats;
+        if (m_nats_link) nats = m_nats_link->get();
         if (m_cfg.stats_format != "json") {
             m_log->info("stats: received={} processed={} matched={} published={} "
                         "match_failures={} publish_failures={} input_dropped={} "
                         "publish_tasks_dropped={} subscriptions={} queue_depth={} "
                         "queue_bytes={} publish_inflight={} avg_fanout_us={:.2f} "
-                        "avg_match_us={:.2f}",
+                        "avg_match_us={:.2f}{}",
                        m_messages_received.load(),
                        ws.processed,
                        ws.matched,
@@ -822,12 +825,13 @@ asio::awaitable<void> sidecar_engine::stats_loop() {
                        ws.queue_bytes,
                        ws.publish_inflight,
                        avg_fanout_us,
-                       avg_match_us);
+                       avg_match_us,
+                       nats ? to_text_fields(*nats) : std::string());
         }
         if (m_cfg.stats_format == "json" || m_cfg.stats_format == "both") {
             m_log->info("stats_json: {}", build_stats_json(
                 m_messages_received.load(), ws, m_sub_mgr.active_count(),
-                avg_fanout_us, avg_match_us));
+                avg_fanout_us, avg_match_us, nats ? &*nats : nullptr));
         }
     }
 }
@@ -840,9 +844,11 @@ std::string sidecar_engine::current_stats_json() const {
     double avg_match_us = ws.match_time_count > 0
         ? (double(ws.match_time_cycles_total) / cycles_per_microsecond()) / double(ws.match_time_count)
         : 0.0;
+    std::optional<nats_link_status::snapshot> nats;
+    if (m_nats_link) nats = m_nats_link->get();
     return build_stats_json(
         m_messages_received.load(), ws, m_sub_mgr.active_count(),
-        avg_fanout_us, avg_match_us);
+        avg_fanout_us, avg_match_us, nats ? &*nats : nullptr);
 }
 
 asio::awaitable<void> sidecar_engine::on_stats_request(
