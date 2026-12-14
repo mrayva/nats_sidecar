@@ -17,7 +17,7 @@ namespace {
 const nats_link_status::clock::time_point t0{};
 const health_settings ten_seconds{10s};
 
-std::string fake_stats() { return R"({"received":7})"; }
+std::string fake_stats() { return R"({"received":7,"nats":{"connected":true}})"; }
 
 nats_link_status::snapshot connected_snapshot() {
     nats_link_status link;
@@ -66,6 +66,16 @@ TEST(health_server, routes_healthz_and_stats) {
                                                ten_seconds, fake_stats);
     EXPECT_EQ(stats.status, 200);
     EXPECT_EQ(stats.body, fake_stats());
+
+    auto metrics = sidecar::route_health_request("GET", "/metrics", connected_snapshot(), 1h,
+                                                 ten_seconds, fake_stats);
+    EXPECT_EQ(metrics.status, 200);
+    EXPECT_EQ(metrics.content_type, sidecar::prometheus_content_type);
+    EXPECT_NE(metrics.body.find("\nnats_sidecar_messages_received_total 7\n"), std::string::npos)
+        << metrics.body;
+    EXPECT_NE(metrics.body.find("\nnats_sidecar_nats_connected 1\n"), std::string::npos)
+        << metrics.body;
+    EXPECT_EQ(ok.content_type, sidecar::json_content_type);
 
     EXPECT_EQ(sidecar::route_health_request("GET", "/", connected_snapshot(), 1h, ten_seconds,
                                             fake_stats).status, 404);
@@ -121,6 +131,13 @@ TEST(health_server, serves_http_over_a_socket) {
 
     auto stats = http_exchange(s.server->port(), "GET /stats HTTP/1.0\r\n\r\n");
     EXPECT_TRUE(stats.ends_with("\r\n\r\n" + fake_stats())) << stats;
+
+    auto metrics = http_exchange(s.server->port(), "GET /metrics HTTP/1.1\r\n\r\n");
+    EXPECT_TRUE(metrics.starts_with("HTTP/1.1 200 OK\r\n")) << metrics;
+    EXPECT_NE(metrics.find("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+              std::string::npos) << metrics;
+    EXPECT_NE(metrics.find("\nnats_sidecar_messages_received_total 7\n"), std::string::npos)
+        << metrics;
 
     // HEAD: the headers, Content-Length included, but no body.
     auto head = http_exchange(s.server->port(), "HEAD /stats HTTP/1.1\r\n\r\n");

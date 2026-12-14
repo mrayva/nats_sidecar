@@ -166,6 +166,7 @@ add_library(sidecar_lib STATIC
     src/health_server.cpp
     src/matching_engine.cpp
     src/nats_link_status.cpp
+    src/prometheus_metrics.cpp
     src/pstree_dialect.cpp
     src/schema_generator.cpp
     src/subscription_manager.cpp
@@ -236,6 +237,7 @@ if(SIDECAR_BUILD_TESTS)
         tests/test_matching_engine.cpp
         tests/test_matching_engine_differential.cpp
         tests/test_nats_link_status.cpp
+        tests/test_prometheus_metrics.cpp
         tests/test_schema_generator.cpp
         tests/test_sidecar_lifecycle.cpp
         tests/test_subscription_manager.cpp

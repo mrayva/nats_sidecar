@@ -17,7 +17,7 @@ health endpoint
     --health-port with a 1 s grace period, the sidecar started before its server: /healthz
     answers without NATS (200, then 503 once the grace period is over), turns 200 once
     connected, 503 again after the server is killed and 200 after it is back; /stats serves the
-    stats JSON with the connection state.
+    stats JSON with the connection state, /metrics the same in the Prometheus text format.
 
 usage: integration_topology.py --nats-server BIN --sidecar BIN --config CONFIG
 Certificates are generated with the openssl CLI.
@@ -380,6 +380,17 @@ def test_health_endpoint(args, temp: Path, logs: list) -> None:
         status, stats = http_get(health_port, "/stats")
         if status != 200 or "received" not in stats or not stats["nats"]["connected"]:
             raise AssertionError(f"unexpected /stats answer: {status} {stats}")
+        with urllib.request.urlopen(f"http://127.0.0.1:{health_port}/metrics", timeout=3) as r:
+            content_type = r.headers.get("Content-Type", "")
+            metrics = r.read().decode()
+        samples = dict(line.rsplit(" ", 1) for line in metrics.splitlines()
+                       if line and not line.startswith("#"))
+        if (not content_type.startswith("text/plain; version=0.0.4")
+                or samples.get("nats_sidecar_nats_connected") != "1"
+                or "nats_sidecar_messages_received_total" not in samples
+                or samples.get(f'nats_sidecar_nats_server_info{{server="127.0.0.1:{nats_port}"}}')
+                != "1"):
+            raise AssertionError(f"unexpected /metrics answer ({content_type}):\n{metrics}")
 
         kill(server)
         server = None

@@ -1,4 +1,5 @@
 #include "health_server.hpp"
+#include "prometheus_metrics.hpp"
 
 #include <asio/as_tuple.hpp>
 #include <asio/co_spawn.hpp>
@@ -38,11 +39,11 @@ std::string json_error(std::string_view message) {
 std::string serialize(const http_response& r, bool head) {
     std::string out = fmt::format(
         "HTTP/1.1 {} {}\r\n"
-        "Content-Type: application/json\r\n"
+        "Content-Type: {}\r\n"
         "Content-Length: {}\r\n"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n",
-        r.status, reason_phrase(r.status), r.body.size());
+        r.status, reason_phrase(r.status), r.content_type, r.body.size());
     if (!r.allow.empty()) out += fmt::format("Allow: {}\r\n", r.allow);
     out += "\r\n";
     if (!head) out += r.body;
@@ -66,14 +67,18 @@ http_response route_health_request(std::string_view method, std::string_view tar
                                    const health_settings& settings,
                                    const std::function<std::string()>& stats_json) {
     const auto path = target.substr(0, target.find('?'));
-    if (path != "/healthz" && path != "/stats") {
-        return {404, json_error("not found; try /healthz or /stats"), {}};
+    if (path != "/healthz" && path != "/stats" && path != "/metrics") {
+        return {404, json_error("not found; try /healthz, /stats or /metrics"), {}};
     }
     if (method != "GET" && method != "HEAD") {
         return {405, json_error("method not allowed"), "GET, HEAD"};
     }
     if (path == "/stats") {
         return {200, stats_json(), {}};
+    }
+    if (path == "/metrics") {
+        return {200, render_prometheus_metrics(nlohmann::json::parse(stats_json())), {},
+                std::string(prometheus_content_type)};
     }
     const bool healthy = is_healthy(link, uptime, settings);
     nlohmann::json body = {

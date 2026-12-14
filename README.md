@@ -107,7 +107,7 @@ the legacy single-connection config shape - they're rejected if the config file 
 | `--tls-ca PATH` | CA (PEM file) to verify the server with; any one of the three TLS options turns TLS on, and without `--tls-ca` the system trust store is used. The server certificate must match the configured host name |
 | `--stats-interval SECS` | Stats log interval in seconds |
 | `--stats-format FORMAT` | Stats log format: `text` (default), `json`, or `both` - see "Stats output" below |
-| `--health-port PORT` | Serve the HTTP health endpoint (`/healthz`, `/stats`) on this port; 0 (default) = off - see "Health endpoint" below |
+| `--health-port PORT` | Serve the HTTP health endpoint (`/healthz`, `/stats`, `/metrics`) on this port; 0 (default) = off - see "Health endpoint" below |
 | `--health-address ADDR` | IP address the health endpoint listens on; default `0.0.0.0` (all interfaces) |
 | `--health-disconnect-grace SECS` | How long NATS may be disconnected (or not yet connected) before `/healthz` reports 503; default 10 |
 | `--log-level LEVEL` | Log level (`debug`, `info`, `warn`, `error`) |
@@ -179,8 +179,9 @@ NATS, so they answer exactly when NATS can't:
 |-------|--------|
 | `GET /healthz` | 200 `{"status":"ok","nats":{...}}` while connected to NATS, and while a disconnect - or the wait for the first connection - has lasted at most `health_disconnect_grace_seconds` (default 10). After that, 503 `{"status":"unavailable","nats":{...}}`. `nats` is the object described above |
 | `GET /stats` | 200 with the stats JSON, the same as a `sidecar.stats` reply |
+| `GET /metrics` | 200 with the same stats in the Prometheus text format (see below) |
 
-`HEAD` works on both. It listens on `health_address`, all interfaces by default since an
+`HEAD` works on all three. It listens on `health_address`, all interfaces by default since an
 orchestrator probes from outside; set `127.0.0.1` if only local checks should reach it. The
 routes are unauthenticated and read-only, but `/stats` shows server addresses and the last
 connection error, so keep the port off public networks.
@@ -197,6 +198,25 @@ readinessProbe:
   httpGet: {path: /healthz, port: 8080}
   periodSeconds: 5
 ```
+
+`/metrics` carries the stats fields as `nats_sidecar_*` metrics, for Prometheus or any compatible
+scraper:
+
+| Metric | Type | From |
+|--------|------|------|
+| `nats_sidecar_messages_received_total`, `_messages_processed_total`, `_matches_total`, `_messages_published_total` | counter | `received`, `processed`, `matched`, `published` |
+| `nats_sidecar_match_failures_total`, `_publish_failures_total`, `_input_dropped_total`, `_publish_tasks_dropped_total` | counter | the matching stats fields |
+| `nats_sidecar_subscriptions`, `_input_queue_messages`, `_input_queue_bytes`, `_publish_inflight` | gauge | `subscriptions`, `queue_depth`, `queue_bytes`, `publish_inflight` |
+| `nats_sidecar_avg_fanout_microseconds`, `_avg_match_microseconds` | gauge | `avg_fanout_us`, `avg_match_us` |
+| `nats_sidecar_nats_connected` | gauge | 1 while connected, else 0 |
+| `nats_sidecar_nats_connects_total`, `_nats_reconnects_total`, `_nats_disconnects_total`, `_nats_errors_total` | counter | the `nats` object's counts |
+| `nats_sidecar_nats_last_error_age_seconds`, `_nats_state_age_seconds` | gauge | left out until there is an error / a first connect |
+| `nats_sidecar_nats_server_info{server="host:port"}` | gauge | always 1; the server it is (or was last) connected to |
+
+The counters restart from 0 with the sidecar, as Prometheus counters may. Example alerts:
+`nats_sidecar_nats_connected == 0` for a few minutes,
+`increase(nats_sidecar_nats_errors_total[10m]) > 0 and increase(nats_sidecar_nats_connects_total[10m]) == 0`
+(attempts failing, e.g. rejected credentials), `rate(nats_sidecar_input_dropped_total[5m]) > 0`.
 
 `avg_fanout_us` is wall-clock time estimating publish size and reserving publish capacity for a row
 that matched (output subjects are no longer resolved here - the publish coroutine writes
