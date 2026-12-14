@@ -874,9 +874,13 @@ TEST(sidecar_engine, unsubscribe_overtaken_by_resubscribe_keeps_subscription) {
         -> asio::awaitable<void> {
         if (op != "delete" || resubscribed) co_return;
         resubscribed = true;
+        // Built before the co_await, not inside it: GCC 13 hits an internal compiler error
+        // (build_special_member_call) on the brace-initialized json temporary in a co_await
+        // operand.
+        auto resub_payload =
+            json_payload({{"expression", "temperature > 30.0"}, {"client_id", "client-1"}});
         co_await sidecar::sidecar_engine_test_access::on_subscribe_request(
-            engine, std::string("_INBOX.resub"),
-            json_payload({{"expression", "temperature > 30.0"}, {"client_id", "client-1"}}));
+            engine, std::string("_INBOX.resub"), std::move(resub_payload));
     };
     ASSERT_TRUE(run_void_to_completion(
         ioc, sidecar::sidecar_engine_test_access::on_unsubscribe_request(
