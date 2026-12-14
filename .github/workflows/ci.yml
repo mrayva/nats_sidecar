@@ -13,6 +13,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # GCC 15 miscompiles `auto [a, b] = co_await f();` (see the script). No build job here
+  # would notice (the sanitizer jobs use older GCC), so this keeps the pattern out.
+  co-await-bindings:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: No structured bindings initialized by co_await
+        run: python3 scripts/check_co_await_bindings.py
+
   build-and-test:
     name: gcc-${{ matrix.gcc }}
     runs-on: ubuntu-24.04
