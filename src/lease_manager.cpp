@@ -8,6 +8,8 @@
 #include <asio/use_awaitable.hpp>
 #include <nlohmann/json.hpp>
 
+#include "jetstream_replicas.hpp"
+
 namespace sidecar {
 
 lease_manager::lease_manager(asio::io_context& ioc,
@@ -16,9 +18,10 @@ lease_manager::lease_manager(asio::io_context& ioc,
                              const std::string& bucket,
                              uint32_t ttl_seconds,
                              uint32_t check_interval_seconds,
-                             std::shared_ptr<spdlog::logger> log)
+                             std::shared_ptr<spdlog::logger> log,
+                             uint32_t replicas)
     : m_ioc(ioc), m_conn(std::move(conn)), m_sub_mgr(sub_mgr),
-      m_bucket(bucket), m_ttl_seconds(ttl_seconds),
+      m_bucket(bucket), m_ttl_seconds(ttl_seconds), m_replicas(replicas),
       m_check_interval_seconds(check_interval_seconds),
       m_log(std::move(log))
 {}
@@ -166,6 +169,7 @@ bool lease_manager::validate_existing_bucket(const nlohmann::json& info) const {
         return false;
     }
 
+    warn_on_replica_mismatch(*m_log, "KV_" + m_bucket, cfg, m_replicas);
     m_log->info("lease_manager: validated KV bucket '{}' (TTL={}s)", m_bucket, m_ttl_seconds);
     return true;
 }
@@ -186,7 +190,7 @@ asio::awaitable<bool> lease_manager::create_bucket(const std::string& stream_nam
         {"max_msgs_per_subject", 1},
         {"max_msg_size", -1},
         {"discard", "old"},
-        {"num_replicas", 1},
+        {"num_replicas", m_replicas},
         {"allow_rollup_hdrs", true},
         {"deny_delete", true},
         {"allow_direct", true}

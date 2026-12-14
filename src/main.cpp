@@ -65,6 +65,7 @@ void log_startup_banner(spdlog::logger& console, const sidecar::config& cfg) {
     console.info("  attributes: {}", cfg.attributes.size());
     console.info("  worker threads: {}", sidecar::effective_worker_count(cfg));
     console.info("  lease bucket: {} (TTL={}s)", cfg.lease_bucket, cfg.lease_ttl_seconds);
+    console.info("  JetStream replicas: {}", cfg.jetstream_replicas);
     console.info("  input queue: {} messages / {} bytes",
                  cfg.input_queue_max_messages, cfg.input_queue_max_bytes);
     console.info("  publication tasks: {} max in-flight",

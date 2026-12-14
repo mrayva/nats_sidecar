@@ -6,12 +6,16 @@
 #include <string_view>
 #include <vector>
 
+#include "jetstream_replicas.hpp"
+
 namespace sidecar {
 
 subscription_registry::subscription_registry(nats_asio::iconnection_sptr conn,
                                               std::string bucket,
-                                              std::shared_ptr<spdlog::logger> log)
-    : m_conn(std::move(conn)), m_bucket(std::move(bucket)), m_log(std::move(log))
+                                              std::shared_ptr<spdlog::logger> log,
+                                              uint32_t replicas)
+    : m_conn(std::move(conn)), m_bucket(std::move(bucket)), m_replicas(replicas),
+      m_log(std::move(log))
 {}
 
 std::string subscription_registry::registry_key(const std::string& expression) {
@@ -90,6 +94,7 @@ bool subscription_registry::validate_existing_bucket(const nlohmann::json& info)
         return false;
     }
 
+    warn_on_replica_mismatch(*m_log, "KV_" + m_bucket, cfg, m_replicas);
     m_log->info("subscription_registry: validated KV bucket '{}'", m_bucket);
     return true;
 }
@@ -109,7 +114,7 @@ asio::awaitable<bool> subscription_registry::create_bucket(std::chrono::millisec
         {"max_msgs_per_subject", 1},
         {"max_msg_size", -1},
         {"discard", "old"},
-        {"num_replicas", 1},
+        {"num_replicas", m_replicas},
         {"allow_rollup_hdrs", true},
         // Load-bearing, not copied boilerplate: entries are permanent by
         // design (see subscription_registry.hpp), and this is a safety rail

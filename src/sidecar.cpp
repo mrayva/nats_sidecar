@@ -1,4 +1,5 @@
 #include "sidecar.hpp"
+#include "jetstream_replicas.hpp"
 #include <nlohmann/json.hpp>
 #include <asio/detached.hpp>
 #include <asio/redirect_error.hpp>
@@ -23,7 +24,8 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     // persisted subscriptions before accepting any input data.
     m_lease_mgr = std::make_unique<lease_manager>(
         m_ioc, m_conn, m_sub_mgr, m_cfg.lease_bucket,
-        m_cfg.lease_ttl_seconds, m_cfg.lease_check_interval_seconds, m_log);
+        m_cfg.lease_ttl_seconds, m_cfg.lease_check_interval_seconds, m_log,
+        m_cfg.jetstream_replicas);
 
     if (!co_await m_lease_mgr->start()) {
         m_log->error("Lease manager failed to start; refusing unsafe startup");
@@ -35,7 +37,7 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     // every instance in a fleet, replacing client-supplied subscribe-request
     // ids (see subscription_registry.hpp).
     m_registry = std::make_unique<subscription_registry>(
-        m_conn, m_cfg.registry_bucket, m_log);
+        m_conn, m_cfg.registry_bucket, m_log, m_cfg.jetstream_replicas);
     if (!co_await m_registry->ensure_bucket()) {
         m_log->error("Subscription registry failed to start; refusing unsafe startup");
         m_ioc.stop();
@@ -333,6 +335,7 @@ bool sidecar_engine::validate_existing_input_stream(
     const auto& stream_cfg = info["config"];
     const auto retention = stream_cfg.value("retention", std::string{});
     const auto subjects = stream_cfg.value("subjects", std::vector<std::string>{});
+    warn_on_replica_mismatch(*m_log, conn.stream, stream_cfg, m_cfg.jetstream_replicas);
 
     // "workqueue" retention is what makes ack-based cleanup work at all
     // (a message is removed once its one logical consumer acks it) and is
@@ -375,7 +378,7 @@ asio::awaitable<bool> sidecar_engine::create_input_stream(
         {"max_age", 0},
         {"max_msg_size", -1},
         {"discard", "old"},
-        {"num_replicas", 1}
+        {"num_replicas", m_cfg.jetstream_replicas}
     };
     std::string payload_str = stream_config.dump();
     auto create_reply_result = co_await m_conn->request(
@@ -452,6 +455,8 @@ bool sidecar_engine::validate_existing_output_stream(const nlohmann::json& info)
     const auto& stream_cfg = info["config"];
     const auto retention = stream_cfg.value("retention", std::string{});
     const auto subjects = stream_cfg.value("subjects", std::vector<std::string>{});
+    warn_on_replica_mismatch(*m_log, m_cfg.output_stream_name, stream_cfg,
+                             m_cfg.jetstream_replicas);
     const std::string expected_subject = m_cfg.output_updates_prefix + ".>";
 
     // "limits" retention, NOT "workqueue" - deliberately different from the input stream. The
@@ -492,7 +497,7 @@ asio::awaitable<bool> sidecar_engine::create_output_stream(std::chrono::millisec
         {"max_age", static_cast<int64_t>(m_cfg.output_stream_max_age_seconds) * 1'000'000'000LL},
         {"max_msg_size", -1},
         {"discard", "old"},
-        {"num_replicas", 1}
+        {"num_replicas", m_cfg.jetstream_replicas}
     };
     std::string payload_str = stream_config.dump();
     auto create_reply_result2 = co_await m_conn->request(

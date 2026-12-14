@@ -99,6 +99,7 @@ unsubscribe_subject: custom.unsubscribe
 lease_bucket: my-leases
 lease_ttl_seconds: 120
 lease_check_interval_seconds: 5
+jetstream_replicas: 3
 registry_bucket: my-registry
 stats_interval_seconds: 30
 log_level: debug
@@ -122,6 +123,7 @@ attributes:
     EXPECT_EQ(cfg.lease_bucket, "my-leases");
     EXPECT_EQ(cfg.lease_ttl_seconds, 120u);
     EXPECT_EQ(cfg.lease_check_interval_seconds, 5u);
+    EXPECT_EQ(cfg.jetstream_replicas, 3u);
     EXPECT_EQ(cfg.registry_bucket, "my-registry");
     EXPECT_EQ(cfg.stats_interval_seconds, 30);
     EXPECT_EQ(cfg.log_level, "debug");

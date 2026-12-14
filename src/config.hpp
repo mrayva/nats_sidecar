@@ -198,6 +198,12 @@ struct config {
     // permanent (no TTL), so there is no check-interval field to go with it.
     std::string registry_bucket = "sidecar-subscriptions";
 
+    // JetStream replicas for every bucket and stream the sidecar creates (lease and registry
+    // buckets, input and output streams); see jetstream_replicas.hpp. 1 suits a single server;
+    // in a JetStream cluster, 3 lets the sidecar's state survive losing a server. Applies only
+    // when creating them: an existing one keeps its count (a warning names the difference).
+    uint32_t jetstream_replicas = 1;
+
     // Boolean-expression attribute schema
     std::vector<attribute_def> attributes;
 

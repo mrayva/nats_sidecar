@@ -55,6 +55,7 @@ cxxopts::Options build_cli_options() {
         ("lease-bucket", "NATS KV lease bucket name", cxxopts::value<std::string>())
         ("lease-ttl", "Lease TTL in seconds", cxxopts::value<uint32_t>())
         ("lease-check-interval", "Lease reconciliation interval in seconds", cxxopts::value<uint32_t>())
+        ("jetstream-replicas", "Replicas (1-5) for the JetStream buckets and streams the sidecar creates", cxxopts::value<uint32_t>())
         ("registry-bucket", "NATS KV subscription-id registry bucket name", cxxopts::value<std::string>())
         ("attr", "Attribute as name:type (repeatable)", cxxopts::value<std::vector<std::string>>())
         ("workers", "Worker thread count (0 = auto)", cxxopts::value<unsigned int>())
@@ -126,6 +127,7 @@ std::optional<std::string> apply_cli_overrides(config& cfg, const cxxopts::Parse
     if (result.count("lease-bucket"))         cfg.lease_bucket = result["lease-bucket"].as<std::string>();
     if (result.count("lease-ttl"))            cfg.lease_ttl_seconds = result["lease-ttl"].as<uint32_t>();
     if (result.count("lease-check-interval")) cfg.lease_check_interval_seconds = result["lease-check-interval"].as<uint32_t>();
+    if (result.count("jetstream-replicas"))   cfg.jetstream_replicas = result["jetstream-replicas"].as<uint32_t>();
     if (result.count("registry-bucket"))      cfg.registry_bucket = result["registry-bucket"].as<std::string>();
     if (result.count("workers"))              cfg.worker_threads = result["workers"].as<unsigned int>();
     if (result.count("pin-io-core"))          cfg.pin_io_core = result["pin-io-core"].as<unsigned int>();
@@ -278,6 +280,11 @@ std::optional<std::string> finalize_and_validate_config(config& cfg) {
         cfg.publish_backpressure_timeout_ms == 0 || cfg.publish_chunk_bytes == 0 ||
         cfg.publish_max_inflight_bytes == 0) {
         return "Lease TTL and all queue/publication limits must be greater than zero";
+    }
+    if (cfg.jetstream_replicas < 1 || cfg.jetstream_replicas > 5) {
+        // JetStream's own limit: a stream has 1 to 5 replicas.
+        return fmt::format("jetstream_replicas must be between 1 and 5 (got {})",
+                           cfg.jetstream_replicas);
     }
     if (cfg.output_stream_enabled &&
         (cfg.output_stream_max_age_seconds == 0 || cfg.output_stream_max_bytes == 0)) {

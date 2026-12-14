@@ -83,6 +83,7 @@ unsubscribe_subject: "sidecar.unsubscribe"
 lease_bucket: "sidecar-leases"
 lease_ttl_seconds: 3600           # bucket is created/validated with this TTL
 lease_check_interval_seconds: 60  # reconcile expired/deleted lease keys
+jetstream_replicas: 1             # replicas (1-5) for the buckets/streams the sidecar creates; 3 in a JetStream cluster
 
 # Example "responsive grace period" profile instead of the defaults above -
 # a dead client's subscription is cleaned up within ~15-20s instead of up to

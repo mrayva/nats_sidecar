@@ -28,6 +28,7 @@ TEST(cli, apply_cli_overrides_applies_all_flags) {
         "--lease-bucket", "my-leases",
         "--lease-ttl", "120",
         "--lease-check-interval", "5",
+        "--jetstream-replicas", "3",
         "--registry-bucket", "my-registry",
         "--workers", "4",
         "--input-queue-max-messages", "500",
@@ -58,6 +59,7 @@ TEST(cli, apply_cli_overrides_applies_all_flags) {
     EXPECT_EQ(cfg.lease_bucket, "my-leases");
     EXPECT_EQ(cfg.lease_ttl_seconds, 120u);
     EXPECT_EQ(cfg.lease_check_interval_seconds, 5u);
+    EXPECT_EQ(cfg.jetstream_replicas, 3u);
     EXPECT_EQ(cfg.registry_bucket, "my-registry");
     EXPECT_EQ(cfg.worker_threads, 4u);
     EXPECT_EQ(cfg.input_queue_max_messages, 500u);
@@ -222,6 +224,25 @@ TEST(cli, finalize_and_validate_config_keeps_explicit_output_prefix) {
 
     EXPECT_FALSE(sidecar::finalize_and_validate_config(cfg).has_value());
     EXPECT_EQ(cfg.output_prefix, "sensor.filtered");
+}
+
+TEST(cli, finalize_and_validate_config_checks_jetstream_replicas_range) {
+    sidecar::config cfg;
+    cfg.input_subjects = {"sensor.data"};
+    cfg.format = sidecar::binary_format::msgpack;
+    cfg.attributes = {{"temperature", sidecar::attribute_type::float_val}};
+
+    for (uint32_t ok : {1u, 3u, 5u}) {
+        cfg.jetstream_replicas = ok;
+        EXPECT_FALSE(sidecar::finalize_and_validate_config(cfg).has_value()) << ok;
+    }
+    // JetStream allows 1 to 5 replicas; 0 or 6 would only fail later, at stream creation.
+    for (uint32_t bad : {0u, 6u}) {
+        cfg.jetstream_replicas = bad;
+        auto err = sidecar::finalize_and_validate_config(cfg);
+        ASSERT_TRUE(err.has_value()) << bad;
+        EXPECT_NE(err->find("jetstream_replicas"), std::string::npos) << *err;
+    }
 }
 
 TEST(cli, finalize_and_validate_config_missing_input_subjects_errors) {

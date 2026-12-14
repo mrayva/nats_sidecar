@@ -39,7 +39,8 @@ public:
                   const std::string& bucket,
                   uint32_t ttl_seconds,
                   uint32_t check_interval_seconds,
-                  std::shared_ptr<spdlog::logger> log);
+                  std::shared_ptr<spdlog::logger> log,
+                  uint32_t replicas = 1); // JetStream replicas when creating the bucket
 
     ~lease_manager();
 
@@ -106,6 +107,7 @@ private:
     subscription_manager& m_sub_mgr;
     std::string m_bucket;
     uint32_t m_ttl_seconds;
+    uint32_t m_replicas;
     uint32_t m_check_interval_seconds;
     std::shared_ptr<spdlog::logger> m_log;
     std::unique_ptr<asio::steady_timer> m_cleanup_timer;

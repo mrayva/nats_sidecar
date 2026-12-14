@@ -2,10 +2,11 @@
 """The sidecar against a nats-server cluster and a TLS server, end to end.
 
 cluster failover
-    A 3-node cluster; the sidecar is given node 1 only (--server). JetStream runs on nodes 2 and
-    3 only, so the sidecar's buckets and streams cannot live on node 1, which is then killed:
-    the sidecar has to reconnect to a node learnt from the server's connect_urls, and serve
-    subscribe requests and match data again from there.
+    A 3-node JetStream cluster; the sidecar is given node 1 only (--server) and creates its
+    buckets with --jetstream-replicas 3, so every node holds a copy of its state. Node 1 is
+    killed: the sidecar has to reconnect to a node learnt from the server's connect_urls, keep
+    the leases it had (unsubscribing an earlier subscription still works), and serve subscribe
+    requests and match data again.
 
 TLS
     A TLS-only server and --tls-ca: the sidecar connects and serves requests, reconnects with a
@@ -17,7 +18,6 @@ Certificates are generated with the openssl CLI.
 """
 
 import argparse
-import json
 import ssl
 import struct
 import subprocess
@@ -112,6 +112,32 @@ def assert_matches_flow(port: int, subscription_id: int, tls: "ssl.SSLContext | 
         publisher.close()
 
 
+def attempt(port: int, action):
+    """`action` on a fresh connection to `port`; None if it times out or the reply is an error.
+    Fresh each time: a socket file that timed out once can't be read again."""
+    client = NatsClient("127.0.0.1", port)
+    try:
+        result = action(client)
+    except (TimeoutError, AssertionError):
+        return None
+    finally:
+        client.close()
+    if isinstance(result, dict) and "error" in result:
+        return None
+    return result
+
+
+def retry(produce, timeout: float, what: str):
+    """produce() until it returns something other than None."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = produce()
+        if result is not None:
+            return result
+        time.sleep(0.2)
+    raise TimeoutError(f"timed out waiting for {what}")
+
+
 def generate_certificate(directory: Path, name: str, host_san: str) -> tuple:
     cert, key = directory / f"{name}.pem", directory / f"{name}.key"
     subprocess.run(
@@ -145,35 +171,34 @@ def test_cluster_failover(args, temp: Path, logs: list) -> None:
                 "--cluster", f"nats://127.0.0.1:{route_ports[i]}", "--cluster_name", "sidecar-it",
                 "--routes", routes, "-n", f"node{i + 1}",
             ]
-            if i > 0:  # JetStream on nodes 2 and 3 only: nothing of the sidecar's on node 1
-                command += ["-js", "-sd", temp / f"cluster-js{i + 1}"]
+            command += ["-js", "-sd", temp / f"cluster-js{i + 1}"]
             nodes.append(start(command, log))
         for i, node in enumerate(nodes):
             wait_for_log(node, temp / f"cluster-node{i + 1}.log", "Server is ready")
 
-        # Node 3 answers JetStream API requests once the meta group (nodes 2 and 3) has a leader.
-        # A fresh connection per probe: a socket file that timed out once can't be read again.
-        def jetstream_ready() -> bool:
-            probe = NatsClient("127.0.0.1", client_ports[2])
-            try:
-                return "error" not in probe.request("$JS.API.INFO", {}, timeout=2)
-            except TimeoutError:
-                return False
-            finally:
-                probe.close()
-
-        wait_until(jetstream_ready, 30, "JetStream on nodes 2 and 3")
-        client = NatsClient("127.0.0.1", client_ports[2])
+        # Node 3 answers JetStream API requests once the meta group has a leader.
+        wait_until(
+            lambda: attempt(client_ports[2], lambda c: c.request("$JS.API.INFO", {}, timeout=2)),
+            30, "JetStream meta leader")
 
         sidecar = start(
-            sidecar_command(args, "sidecar-it-cluster", "--server", f"127.0.0.1:{client_ports[0]}"),
+            sidecar_command(args, "sidecar-it-cluster", "--server", f"127.0.0.1:{client_ports[0]}",
+                            "--jetstream-replicas", "3"),
             sidecar_log,
         )
         wait_for_log(sidecar, sidecar_log, "Sidecar engine started")
         if f"Connected to NATS at 127.0.0.1:{client_ports[0]}" not in sidecar_log.read_text():
             raise AssertionError("sidecar did not connect to node 1")
 
-        assert_matches_flow(client_ports[2], subscribe(client, "cluster-client-1"))
+        client = NatsClient("127.0.0.1", client_ports[2])
+        lease_info = client.request("$JS.API.STREAM.INFO.KV_sidecar-it-cluster", {})
+        replicas = lease_info.get("config", {}).get("num_replicas")
+        if replicas != 3:
+            raise AssertionError(f"lease bucket created with {replicas} replica(s), not 3")
+        first = subscribe(client, "cluster-client-1")
+        assert_matches_flow(client_ports[2], first)
+        client.close()
+        client = None
 
         kill(nodes[0])
         wait_until(lambda: count_in_log(sidecar_log, "Connected to NATS at") >= 2, 20,
@@ -181,18 +206,17 @@ def test_cluster_failover(args, temp: Path, logs: list) -> None:
         if sidecar.poll() is not None:
             raise AssertionError(f"sidecar exited with status {sidecar.returncode}")
 
-        # Served from the new node: the request subscription was restored, and data published
-        # on node 3 still reaches the matcher and comes out again.
-        client.close()
-        client = NatsClient("127.0.0.1", client_ports[2])
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                second = subscribe(client, "cluster-client-2")
-                break
-            except TimeoutError:
-                if time.monotonic() > deadline:
-                    raise
+        # Served from the new node, with the state node 1 held a copy of: the lease made before
+        # the failover can be released, and a new subscription is matched. Retried while
+        # JetStream elects new leaders for the streams node 1 led.
+        released = retry(lambda: attempt(client_ports[2], lambda c: c.request(
+            "sidecar.unsubscribe", {"id": first, "client_id": "cluster-client-1"}, timeout=3)),
+            30, "unsubscribe after the failover")
+        if released != {"id": first, "removed": True}:
+            raise AssertionError(f"lease from before the failover not released: {released}")
+        second = retry(lambda: attempt(client_ports[2],
+                                       lambda c: subscribe(c, "cluster-client-2")),
+                       30, "subscribe after the failover")
         assert_matches_flow(client_ports[2], second)
         print("cluster failover: ok")
     finally:

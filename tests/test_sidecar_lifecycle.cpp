@@ -1169,6 +1169,33 @@ TEST(sidecar_engine, ensure_input_stream_creates_stream_when_missing) {
         ioc, sidecar::sidecar_engine_test_access::ensure_input_stream(engine)));
 }
 
+TEST(sidecar_engine, ensure_input_stream_creates_stream_with_configured_replicas) {
+    asio::io_context ioc(1);
+    auto cfg = jetstream_config();
+    cfg.jetstream_replicas = 3;
+    sidecar::sidecar_engine engine(ioc, cfg, make_log());
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::sidecar_engine_test_access::inject_dependencies(engine, conn);
+
+    nlohmann::json created;
+    conn->on_request = [&created](std::string_view subject, std::span<const char> payload,
+                                  std::chrono::milliseconds)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        if (subject == "$JS.API.STREAM.INFO.sensor-input") {
+            co_return std::pair{json_message({{"error", {{"code", 404}}}}), nats_asio::status{}};
+        }
+        if (subject == "$JS.API.STREAM.CREATE.sensor-input") {
+            created = nlohmann::json::parse(std::string_view(payload.data(), payload.size()));
+            co_return std::pair{json_message(nlohmann::json::object()), nats_asio::status{}};
+        }
+        co_return std::pair{nats_asio::message{}, nats_asio::status(nats_asio::error_code::not_found)};
+    };
+
+    EXPECT_TRUE(run_to_completion<bool>(
+        ioc, sidecar::sidecar_engine_test_access::ensure_input_stream(engine)));
+    EXPECT_EQ(created.value("num_replicas", 0), 3);
+}
+
 TEST(sidecar_engine, ensure_input_stream_accepts_existing_stream_with_matching_config) {
     asio::io_context ioc(1);
     sidecar::sidecar_engine engine(ioc, jetstream_config(), make_log());

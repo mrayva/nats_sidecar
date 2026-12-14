@@ -319,6 +319,31 @@ TEST(lease_manager, start_creates_bucket_when_stream_is_missing) {
     EXPECT_TRUE(run_to_completion<bool>(ioc, lm.start()));
 }
 
+TEST(lease_manager, start_creates_bucket_with_configured_replicas) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_manager sub_mgr(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm(ioc, conn, sub_mgr, "test-leases", 60, 60, make_log(),
+                              /*replicas=*/3);
+
+    nlohmann::json created;
+    conn->on_request = [&created](std::string_view subject, std::span<const char> payload,
+                                  std::chrono::milliseconds)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        if (subject == "$JS.API.STREAM.INFO.KV_test-leases") {
+            co_return std::pair{json_message({{"error", {{"code", 404}}}}), nats_asio::status{}};
+        }
+        if (subject == "$JS.API.STREAM.CREATE.KV_test-leases") {
+            created = nlohmann::json::parse(std::string_view(payload.data(), payload.size()));
+            co_return std::pair{json_message(nlohmann::json::object()), nats_asio::status{}};
+        }
+        co_return std::pair{nats_asio::message{}, nats_asio::status(nats_asio::error_code::not_found)};
+    };
+
+    EXPECT_TRUE(run_to_completion<bool>(ioc, lm.start()));
+    EXPECT_EQ(created.value("num_replicas", 0), 3);
+}
+
 TEST(lease_manager, start_accepts_existing_bucket_with_matching_config) {
     asio::io_context ioc(1);
     auto conn = std::make_shared<sidecar_test::fake_connection>();

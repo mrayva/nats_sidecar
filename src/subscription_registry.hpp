@@ -28,7 +28,8 @@ namespace sidecar {
 class subscription_registry {
 public:
     subscription_registry(nats_asio::iconnection_sptr conn, std::string bucket,
-                          std::shared_ptr<spdlog::logger> log);
+                          std::shared_ptr<spdlog::logger> log,
+                          uint32_t replicas = 1); // JetStream replicas when creating the bucket
 
     // Validate/provision the KV bucket. Must be called after the NATS
     // connection is established, before resolve_id() is used.
@@ -61,6 +62,7 @@ private:
 
     nats_asio::iconnection_sptr m_conn;
     std::string m_bucket;
+    uint32_t m_replicas;
     std::shared_ptr<spdlog::logger> m_log;
 };
 

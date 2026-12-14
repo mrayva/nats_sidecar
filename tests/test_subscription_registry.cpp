@@ -183,6 +183,51 @@ TEST(subscription_registry, ensure_bucket_creates_bucket_when_missing) {
     EXPECT_TRUE(run_to_completion<bool>(ioc, reg.ensure_bucket()));
 }
 
+TEST(subscription_registry, ensure_bucket_creates_bucket_with_configured_replicas) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_registry reg(conn, "test-registry", make_log(), /*replicas=*/3);
+
+    nlohmann::json created;
+    conn->on_request = [&created](std::string_view subject, std::span<const char> payload,
+                                  std::chrono::milliseconds)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        if (subject == "$JS.API.STREAM.INFO.KV_test-registry") {
+            co_return std::pair{json_message({{"error", {{"code", 404}}}}), nats_asio::status{}};
+        }
+        if (subject == "$JS.API.STREAM.CREATE.KV_test-registry") {
+            created = nlohmann::json::parse(std::string_view(payload.data(), payload.size()));
+            co_return std::pair{json_message(nlohmann::json::object()), nats_asio::status{}};
+        }
+        co_return std::pair{nats_asio::message{}, nats_asio::status(nats_asio::error_code::not_found)};
+    };
+
+    EXPECT_TRUE(run_to_completion<bool>(ioc, reg.ensure_bucket()));
+    EXPECT_EQ(created.value("num_replicas", 0), 3);
+}
+
+// A replica count different from jetstream_replicas is left alone (and warned about), not a
+// reason to refuse to start: it changes nothing about how the bucket behaves.
+TEST(subscription_registry, ensure_bucket_accepts_existing_bucket_with_other_replica_count) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_registry reg(conn, "test-registry", make_log(), /*replicas=*/3);
+
+    conn->on_request = [](std::string_view subject, std::span<const char>, std::chrono::milliseconds)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        if (subject == "$JS.API.STREAM.INFO.KV_test-registry") {
+            co_return std::pair{
+                json_message({{"config", {{"max_msgs_per_subject", 1},
+                                          {"num_replicas", 1},
+                                          {"subjects", {"$KV.test-registry.>"}}}}}),
+                nats_asio::status{}};
+        }
+        co_return std::pair{nats_asio::message{}, nats_asio::status(nats_asio::error_code::not_found)};
+    };
+
+    EXPECT_TRUE(run_to_completion<bool>(ioc, reg.ensure_bucket()));
+}
+
 TEST(subscription_registry, ensure_bucket_accepts_existing_bucket_with_matching_config) {
     asio::io_context ioc(1);
     auto conn = std::make_shared<sidecar_test::fake_connection>();

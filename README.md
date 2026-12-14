@@ -95,6 +95,7 @@ the legacy single-connection config shape - they're rejected if the config file 
 | `--lease-bucket NAME` | NATS KV lease bucket name |
 | `--lease-ttl SECS` | Lease TTL in seconds |
 | `--lease-check-interval SECS` | Lease reconciliation interval in seconds |
+| `--jetstream-replicas N` | Replicas (1-5) for the JetStream buckets and streams the sidecar creates; default 1. Use 3 in a JetStream cluster |
 | `--attr NAME:TYPE` | Attribute definition (repeatable) |
 | `--workers N` | Worker thread count (0 = auto) |
 | `--input-queue-max-messages N` | Maximum queued input messages |
@@ -234,6 +235,11 @@ lease_check_interval_seconds: 60
 # mapping shared by every instance in a fleet. Entries are permanent (no
 # TTL), so there's no check-interval field to go with it.
 registry_bucket: "sidecar-subscriptions"
+
+# Replicas for every JetStream bucket and stream the sidecar creates (1-5).
+# 1 suits a single server; in a JetStream cluster use 3, or the server that
+# holds the lease and registry buckets is one the sidecar cannot lose.
+jetstream_replicas: 1
 
 # Attribute schema for boolean expressions
 attributes:
@@ -581,6 +587,13 @@ The sidecar creates both the lease bucket and the `registry_bucket` when absent,
 their settings when they already exist (TTL/history for leases, history for the registry - which
 has no TTL of its own). A configuration mismatch fails startup. Lease records contain enough
 metadata to restore active subscriptions with their original IDs after a sidecar restart.
+
+Both buckets, and the input and output streams, are created with `jetstream_replicas` replicas
+(default 1). With 1, each lives on a single server: in a JetStream cluster, losing that server
+loses leases and subscription ids even though the sidecar's connection fails over to another
+member - use 3 there. The setting applies only when the sidecar creates a bucket or stream; an
+existing one keeps its replica count, and the sidecar logs a warning (with the `nats stream edit
+... --replicas N` command) when it differs, rather than refusing to start.
 
 ### Unsubscribe
 
