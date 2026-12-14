@@ -220,6 +220,14 @@ struct config {
     // (never "stats:") so it can't collide with any existing `grep 'stats:'`-based tooling.
     std::string stats_format = "text";
 
+    // HTTP health endpoint (health_server.hpp): GET /healthz and /stats. 0 = off. Listens on
+    // health_address - all interfaces by default, since an orchestrator probes from outside.
+    // /healthz turns 503 once NATS has been disconnected (or not yet connected) for longer than
+    // health_disconnect_grace_seconds.
+    int health_port = 0;
+    std::string health_address = "0.0.0.0";
+    int health_disconnect_grace_seconds = 10;
+
     // Worker threads for parallel message processing (0 = hardware_concurrency)
     unsigned int worker_threads = 0;
 

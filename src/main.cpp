@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "config.hpp"
+#include "health_server.hpp"
 #include "schema_generator.hpp"
 #include "sidecar.hpp"
 #include "tls_config.hpp"
@@ -66,6 +67,10 @@ void log_startup_banner(spdlog::logger& console, const sidecar::config& cfg) {
     console.info("  worker threads: {}", sidecar::effective_worker_count(cfg));
     console.info("  lease bucket: {} (TTL={}s)", cfg.lease_bucket, cfg.lease_ttl_seconds);
     console.info("  JetStream replicas: {}", cfg.jetstream_replicas);
+    if (cfg.health_port != 0) {
+        console.info("  health endpoint: http://{}:{}/healthz (503 after {}s without NATS)",
+                     cfg.health_address, cfg.health_port, cfg.health_disconnect_grace_seconds);
+    }
     console.info("  input queue: {} messages / {} bytes",
                  cfg.input_queue_max_messages, cfg.input_queue_max_bytes);
     console.info("  publication tasks: {} max in-flight",
@@ -160,6 +165,24 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
         co_return;
     };
 
+    // Started before connecting: it answers while NATS can't (/healthz 503 once the wait for
+    // NATS outlasts the grace period).
+    std::shared_ptr<sidecar::health_server> health;
+    if (cfg.health_port != 0) {
+        try {
+            health = std::make_shared<sidecar::health_server>(
+                ioc, cfg.health_address, static_cast<uint16_t>(cfg.health_port),
+                sidecar::health_settings{std::chrono::seconds(cfg.health_disconnect_grace_seconds)},
+                nats_link, [engine] { return engine->current_stats_json(); }, console);
+        } catch (const std::system_error& e) {
+            console->error("Cannot listen on {}:{} for the health endpoint: {}",
+                           cfg.health_address, cfg.health_port, e.what());
+            return 1;
+        }
+        health->start();
+        console->info("Health endpoint listening on {}:{}", cfg.health_address, health->port());
+    }
+
     auto conn = nats_asio::create_connection(
         ioc, on_connected, on_disconnected, on_error, ssl_conf);
 
@@ -183,6 +206,7 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
 
     // Shutdown ordering:
     // 1. Stop worker threads (drain queue + join)
+    if (health) health->stop();
     engine->stop_workers();
 
     // 2. Resume queued publish coroutines and wait for every accepted task.

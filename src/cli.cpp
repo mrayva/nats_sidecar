@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include <asio/ip/address.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <thread>
@@ -78,6 +79,9 @@ cxxopts::Options build_cli_options() {
         ("stats-interval", "Stats log interval in seconds", cxxopts::value<int>())
         ("log-level", "Log level (debug|info|warn|error)", cxxopts::value<std::string>())
         ("stats-format", "Stats log format (text|json|both)", cxxopts::value<std::string>())
+        ("health-port", "HTTP health endpoint port (/healthz, /stats); 0 = off", cxxopts::value<int>())
+        ("health-address", "HTTP health endpoint address (default 0.0.0.0)", cxxopts::value<std::string>())
+        ("health-disconnect-grace", "Seconds NATS may be disconnected before /healthz reports 503", cxxopts::value<int>())
         ("generate-schema", "Infer attributes from a sample binary file", cxxopts::value<std::string>())
         ("v,verbose", "Enable debug logging")
         ("h,help", "Print help");
@@ -149,6 +153,10 @@ std::optional<std::string> apply_cli_overrides(config& cfg, const cxxopts::Parse
     if (result.count("stats-interval"))       cfg.stats_interval_seconds = result["stats-interval"].as<int>();
     if (result.count("log-level"))            cfg.log_level = result["log-level"].as<std::string>();
     if (result.count("stats-format"))         cfg.stats_format = result["stats-format"].as<std::string>();
+    if (result.count("health-port"))          cfg.health_port = result["health-port"].as<int>();
+    if (result.count("health-address"))       cfg.health_address = result["health-address"].as<std::string>();
+    if (result.count("health-disconnect-grace"))
+        cfg.health_disconnect_grace_seconds = result["health-disconnect-grace"].as<int>();
     if (result.count("verbose"))              cfg.log_level = "debug";
 
     if (result.count("format")) {
@@ -280,6 +288,21 @@ std::optional<std::string> finalize_and_validate_config(config& cfg) {
         cfg.publish_backpressure_timeout_ms == 0 || cfg.publish_chunk_bytes == 0 ||
         cfg.publish_max_inflight_bytes == 0) {
         return "Lease TTL and all queue/publication limits must be greater than zero";
+    }
+    if (cfg.health_port < 0 || cfg.health_port > 65535) {
+        return fmt::format("health_port must be between 0 (off) and 65535 (got {})",
+                           cfg.health_port);
+    }
+    if (cfg.health_port != 0) {
+        asio::error_code ec;
+        (void)asio::ip::make_address(cfg.health_address, ec);
+        if (ec) {
+            return fmt::format("health_address '{}' is not an IP address", cfg.health_address);
+        }
+    }
+    if (cfg.health_disconnect_grace_seconds < 0) {
+        return fmt::format("health_disconnect_grace_seconds must not be negative (got {})",
+                           cfg.health_disconnect_grace_seconds);
     }
     if (cfg.jetstream_replicas < 1 || cfg.jetstream_replicas > 5) {
         // JetStream's own limit: a stream has 1 to 5 replicas.

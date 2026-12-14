@@ -107,6 +107,9 @@ the legacy single-connection config shape - they're rejected if the config file 
 | `--tls-ca PATH` | CA (PEM file) to verify the server with; any one of the three TLS options turns TLS on, and without `--tls-ca` the system trust store is used. The server certificate must match the configured host name |
 | `--stats-interval SECS` | Stats log interval in seconds |
 | `--stats-format FORMAT` | Stats log format: `text` (default), `json`, or `both` - see "Stats output" below |
+| `--health-port PORT` | Serve the HTTP health endpoint (`/healthz`, `/stats`) on this port; 0 (default) = off - see "Health endpoint" below |
+| `--health-address ADDR` | IP address the health endpoint listens on; default `0.0.0.0` (all interfaces) |
+| `--health-disconnect-grace SECS` | How long NATS may be disconnected (or not yet connected) before `/healthz` reports 503; default 10 |
 | `--log-level LEVEL` | Log level (`debug`, `info`, `warn`, `error`) |
 | `--generate-schema PATH` | Infer attributes from a sample binary file and print YAML |
 | `-v, --verbose` | Enable debug logging (shorthand for `--log-level debug`) |
@@ -162,10 +165,38 @@ connection, for monitoring and health checks:
 | `last_error`, `last_error_age_s` | The latest of those errors and how many seconds ago it happened; `null` if none yet |
 | `state_age_s` | Seconds since the last connect or disconnect; `null` before the first |
 
-Things worth alerting on: `connected` false for longer than a reconnect normally takes (only the
-periodic log line shows that, since the `sidecar.stats` request needs a connection), `errors`
-climbing while `connects` stays put (every attempt failing, e.g. rejected credentials), and
-`reconnects` climbing steadily (the sidecar keeps losing its server).
+Things worth alerting on: `connected` false for longer than a reconnect normally takes (the
+`sidecar.stats` request needs a connection, so use the periodic log line or the health endpoint
+below for that), `errors` climbing while `connects` stays put (every attempt failing, e.g.
+rejected credentials), and `reconnects` climbing steadily (the sidecar keeps losing its server).
+
+### Health endpoint
+
+With `health_port` set (off by default), the sidecar serves two HTTP routes. They don't depend on
+NATS, so they answer exactly when NATS can't:
+
+| Route | Answer |
+|-------|--------|
+| `GET /healthz` | 200 `{"status":"ok","nats":{...}}` while connected to NATS, and while a disconnect - or the wait for the first connection - has lasted at most `health_disconnect_grace_seconds` (default 10). After that, 503 `{"status":"unavailable","nats":{...}}`. `nats` is the object described above |
+| `GET /stats` | 200 with the stats JSON, the same as a `sidecar.stats` reply |
+
+`HEAD` works on both. It listens on `health_address`, all interfaces by default since an
+orchestrator probes from outside; set `127.0.0.1` if only local checks should reach it. The
+routes are unauthenticated and read-only, but `/stats` shows server addresses and the last
+connection error, so keep the port off public networks.
+
+The grace period lets the sidecar ride out a normal reconnect - a server restart, a failover to
+another cluster node - without failing its probe. For Kubernetes, for example:
+
+```yaml
+livenessProbe:
+  httpGet: {path: /healthz, port: 8080}
+  periodSeconds: 10
+  failureThreshold: 3      # restarted after ~30 s more without NATS
+readinessProbe:
+  httpGet: {path: /healthz, port: 8080}
+  periodSeconds: 5
+```
 
 `avg_fanout_us` is wall-clock time estimating publish size and reserving publish capacity for a row
 that matched (output subjects are no longer resolved here - the publish coroutine writes
@@ -261,6 +292,12 @@ registry_bucket: "sidecar-subscriptions"
 # 1 suits a single server; in a JetStream cluster use 3, or the server that
 # holds the lease and registry buckets is one the sidecar cannot lose.
 jetstream_replicas: 1
+
+# HTTP health endpoint (/healthz, /stats); 0 = off. /healthz is 503 once NATS
+# has been unreachable for longer than the grace period.
+health_port: 0
+health_address: "0.0.0.0"
+health_disconnect_grace_seconds: 10
 
 # Attribute schema for boolean expressions
 attributes:

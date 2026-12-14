@@ -29,6 +29,9 @@ TEST(cli, apply_cli_overrides_applies_all_flags) {
         "--lease-ttl", "120",
         "--lease-check-interval", "5",
         "--jetstream-replicas", "3",
+        "--health-port", "8080",
+        "--health-address", "127.0.0.1",
+        "--health-disconnect-grace", "30",
         "--registry-bucket", "my-registry",
         "--workers", "4",
         "--input-queue-max-messages", "500",
@@ -60,6 +63,9 @@ TEST(cli, apply_cli_overrides_applies_all_flags) {
     EXPECT_EQ(cfg.lease_ttl_seconds, 120u);
     EXPECT_EQ(cfg.lease_check_interval_seconds, 5u);
     EXPECT_EQ(cfg.jetstream_replicas, 3u);
+    EXPECT_EQ(cfg.health_port, 8080);
+    EXPECT_EQ(cfg.health_address, "127.0.0.1");
+    EXPECT_EQ(cfg.health_disconnect_grace_seconds, 30);
     EXPECT_EQ(cfg.registry_bucket, "my-registry");
     EXPECT_EQ(cfg.worker_threads, 4u);
     EXPECT_EQ(cfg.input_queue_max_messages, 500u);
@@ -243,6 +249,38 @@ TEST(cli, finalize_and_validate_config_checks_jetstream_replicas_range) {
         ASSERT_TRUE(err.has_value()) << bad;
         EXPECT_NE(err->find("jetstream_replicas"), std::string::npos) << *err;
     }
+}
+
+TEST(cli, finalize_and_validate_config_checks_the_health_endpoint_settings) {
+    auto valid = [] {
+        sidecar::config cfg;
+        cfg.input_subjects = {"sensor.data"};
+        cfg.format = sidecar::binary_format::msgpack;
+        cfg.attributes = {{"temperature", sidecar::attribute_type::float_val}};
+        return cfg;
+    };
+    auto error_for = [&](auto change) {
+        auto cfg = valid();
+        change(cfg);
+        return sidecar::finalize_and_validate_config(cfg);
+    };
+    EXPECT_FALSE(error_for([](auto& c) { c.health_port = 0; }).has_value());
+    EXPECT_FALSE(error_for([](auto& c) { c.health_port = 8080; c.health_address = "::"; }).has_value());
+    EXPECT_FALSE(error_for([](auto& c) { c.health_disconnect_grace_seconds = 0; }).has_value());
+    // The address only matters with the endpoint on.
+    EXPECT_FALSE(error_for([](auto& c) { c.health_address = "nonsense"; }).has_value());
+
+    auto expect_error = [&](auto change, std::string_view field) {
+        auto err = error_for(change);
+        ASSERT_TRUE(err.has_value()) << field;
+        EXPECT_NE(err->find(field), std::string::npos) << *err;
+    };
+    expect_error([](auto& c) { c.health_port = -1; }, "health_port");
+    expect_error([](auto& c) { c.health_port = 65536; }, "health_port");
+    expect_error([](auto& c) { c.health_port = 8080; c.health_address = "localhost:80"; },
+                 "health_address");
+    expect_error([](auto& c) { c.health_disconnect_grace_seconds = -1; },
+                 "health_disconnect_grace_seconds");
 }
 
 TEST(cli, finalize_and_validate_config_missing_input_subjects_errors) {

@@ -40,6 +40,11 @@ public:
     // Wait until every accepted output publication task has completed.
     asio::awaitable<bool> wait_for_publications(std::chrono::milliseconds timeout);
 
+    // The stats JSON, shared by stats_loop(), on_stats_request() and the HTTP /stats route
+    // (health_server) so all report the exact same fields/derivation (avg_fanout_us/avg_match_us
+    // included). Call on the I/O thread.
+    std::string current_stats_json() const;
+
 private:
     friend struct sidecar_engine_test_access;
 
@@ -119,10 +124,6 @@ private:
     // Periodic stats logging
     asio::awaitable<void> stats_loop();
 
-    // Shared by stats_loop() and on_stats_request() so both report the exact
-    // same fields/derivation (avg_fanout_us/avg_match_us included) rather
-    // than duplicating the computation.
-    std::string current_stats_json() const;
 
     // Callback: on-demand stats request (request/reply pattern, mirroring
     // on_subscribe_request/on_unsubscribe_request above). No request body is

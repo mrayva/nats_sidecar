@@ -163,6 +163,7 @@ add_library(sidecar_lib STATIC
     src/config.cpp
     src/dialect.cpp
     src/event_bridge.cpp
+    src/health_server.cpp
     src/matching_engine.cpp
     src/nats_link_status.cpp
     src/pstree_dialect.cpp
@@ -229,6 +230,7 @@ if(SIDECAR_BUILD_TESTS)
         tests/test_config_loading.cpp
         tests/test_dialect.cpp
         tests/test_event_bridge.cpp
+        tests/test_health_server.cpp
         tests/test_lease_manager.cpp
         tests/test_match_timing.cpp
         tests/test_matching_engine.cpp

@@ -13,17 +13,26 @@ TLS
     fresh TLS session after the server restarts (no handshake errors on the new server), and
     refuses a server certificate issued for another host, logging why.
 
+health endpoint
+    --health-port with a 1 s grace period, the sidecar started before its server: /healthz
+    answers without NATS (200, then 503 once the grace period is over), turns 200 once
+    connected, 503 again after the server is killed and 200 after it is back; /stats serves the
+    stats JSON with the connection state.
+
 usage: integration_topology.py --nats-server BIN --sidecar BIN --config CONFIG
 Certificates are generated with the openssl CLI.
 """
 
 import argparse
+import json
 import ssl
 import struct
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from integration_sidecar import NatsClient, free_port, stop_process, wait_for_log
@@ -315,6 +324,80 @@ def test_tls_wrong_host(args, temp: Path, logs: list) -> None:
             kill(server)
 
 
+def http_get(port: int, path: str) -> tuple:
+    """(status, parsed JSON body) of GET http://127.0.0.1:port/path; (None, error) if unreachable."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        return None, str(e)
+
+
+def wait_for_health(port: int, status: int, timeout: float, what: str) -> dict:
+    last = [None]
+
+    def check() -> bool:
+        last[0] = http_get(port, "/healthz")
+        return last[0][0] == status
+    try:
+        wait_until(check, timeout, what)
+    except TimeoutError as e:
+        raise AssertionError(f"{e}; last /healthz answer: {last[0]}") from None
+    return last[0][1]
+
+
+def test_health_endpoint(args, temp: Path, logs: list) -> None:
+    nats_port, health_port = free_port(), free_port()
+    server_command = [args.nats_server, "-a", "127.0.0.1", "-p", nats_port, "-js",
+                      "-sd", temp / "health-js"]
+    first_log, second_log, sidecar_log = (
+        temp / "health-server-1.log", temp / "health-server-2.log", temp / "health-sidecar.log")
+    logs.extend([first_log, second_log, sidecar_log])
+    server = sidecar = None
+    try:
+        # No server yet: the endpoint answers anyway, healthy for the grace period, then not.
+        sidecar = start(
+            sidecar_command(args, "sidecar-it-health", "-a", "127.0.0.1", "-p", str(nats_port),
+                            "--health-port", str(health_port), "--health-disconnect-grace", "1"),
+            sidecar_log,
+        )
+        wait_for_log(sidecar, sidecar_log, "Health endpoint listening")
+        status, body = http_get(health_port, "/healthz")
+        if status != 200 or body["nats"]["connected"]:
+            raise AssertionError(f"within the grace period, before NATS: {status} {body}")
+        body = wait_for_health(health_port, 503, 5, "/healthz to report the missing server")
+        if body["status"] != "unavailable" or body["nats"]["errors"] < 1:
+            raise AssertionError(f"unexpected /healthz body without NATS: {body}")
+
+        server = start(server_command, first_log)
+        wait_for_log(server, first_log, "Server is ready")
+        wait_for_log(sidecar, sidecar_log, "Sidecar engine started")
+        body = wait_for_health(health_port, 200, 5, "/healthz after connecting")
+        if body["nats"]["server"] != f"127.0.0.1:{nats_port}":
+            raise AssertionError(f"unexpected /healthz body when connected: {body}")
+        status, stats = http_get(health_port, "/stats")
+        if status != 200 or "received" not in stats or not stats["nats"]["connected"]:
+            raise AssertionError(f"unexpected /stats answer: {status} {stats}")
+
+        kill(server)
+        server = None
+        wait_for_health(health_port, 503, 10, "/healthz after the server is killed")
+
+        server = start(server_command, second_log)
+        wait_for_log(server, second_log, "Server is ready")
+        body = wait_for_health(health_port, 200, 20, "/healthz after the server is back")
+        if body["nats"]["reconnects"] != 1:
+            raise AssertionError(f"unexpected /healthz body after reconnecting: {body}")
+        print("health endpoint: ok")
+    finally:
+        if sidecar is not None:
+            stop_process(sidecar, "health sidecar")
+        if server is not None:
+            kill(server)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nats-server", required=True, type=Path)
@@ -328,6 +411,7 @@ def main() -> None:
             test_cluster_failover(args, Path(temp), logs)
             test_tls_reconnect(args, Path(temp), logs)
             test_tls_wrong_host(args, Path(temp), logs)
+            test_health_endpoint(args, Path(temp), logs)
         except Exception:
             for path in logs:
                 if path.exists():

@@ -113,6 +113,12 @@ attributes:
 stats_interval_seconds: 10
 log_level: info
 
+# HTTP health endpoint: GET /healthz (503 once NATS has been unreachable for
+# longer than health_disconnect_grace_seconds) and GET /stats. 0 = off.
+# health_port: 8080
+# health_address: "0.0.0.0"
+# health_disconnect_grace_seconds: 10
+
 # Worker threads for parallel message processing
 # 0 = use std::thread::hardware_concurrency()
 # worker_threads: 4

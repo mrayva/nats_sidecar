@@ -248,6 +248,10 @@ config load_config(const std::string& path) {
     if (auto n = root["stats_interval_seconds"]) cfg.stats_interval_seconds = n.as<int>();
     if (auto n = root["log_level"])              cfg.log_level = n.as<std::string>();
     if (auto n = root["stats_format"])           cfg.stats_format = n.as<std::string>();
+    if (auto n = root["health_port"])            cfg.health_port = n.as<int>();
+    if (auto n = root["health_address"])         cfg.health_address = n.as<std::string>();
+    if (auto n = root["health_disconnect_grace_seconds"])
+        cfg.health_disconnect_grace_seconds = n.as<int>();
     if (auto n = root["worker_threads"])         cfg.worker_threads = n.as<unsigned int>();
     if (auto n = root["input_queue_max_messages"]) cfg.input_queue_max_messages = n.as<std::size_t>();
     if (auto n = root["input_queue_max_bytes"])    cfg.input_queue_max_bytes = n.as<std::size_t>();
