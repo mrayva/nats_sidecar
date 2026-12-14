@@ -4,6 +4,7 @@ import argparse
 import json
 import signal
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -11,14 +12,33 @@ from pathlib import Path
 
 
 class NatsClient:
-    def __init__(self, host: str, port: int, socket_timeout: float = 5) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        socket_timeout: float = 5,
+        tls_context: "ssl.SSLContext | None" = None,
+    ) -> None:
         self._socket = socket.create_connection((host, port), timeout=5)
         self._socket.settimeout(socket_timeout)
-        self._stream = self._socket.makefile("rb")
         self._next_sid = 1
         self._next_inbox = 1
 
-        info = self._readline()
+        if tls_context is None:
+            self._stream = self._socket.makefile("rb")
+            info = self._readline()
+        else:
+            # The server sends INFO in plaintext, then expects the TLS handshake. Read INFO a byte
+            # at a time so no buffered reader swallows the start of the handshake.
+            raw = b""
+            while not raw.endswith(b"\r\n"):
+                chunk = self._socket.recv(1)
+                if not chunk:
+                    raise ConnectionError("NATS connection closed before INFO")
+                raw += chunk
+            info = raw[:-2]
+            self._socket = tls_context.wrap_socket(self._socket, server_hostname=host)
+            self._stream = self._socket.makefile("rb")
         if not info.startswith(b"INFO "):
             raise RuntimeError(f"expected INFO, received {info!r}")
         self._send(b'CONNECT {"verbose":false,"pedantic":false}\r\nPING\r\n')
@@ -38,12 +58,15 @@ class NatsClient:
         self._wait_for_pong()
         return sid
 
-    def read_message(self):
+    def read_message(self, timeout: "float | None" = None):
         """Public, non-raising wrapper around _read_event() for a standing subscribe_raw()
         subscription - returns (subject, payload_bytes) for a real message, or None on a
         protocol no-op (PING/PONG/etc., already handled inside _read_event()) OR a read timeout
         (this NatsClient's own socket_timeout - the caller's loop is expected to check its own
-        stop condition and call again, not treat a timeout as an error)."""
+        stop condition and call again, not treat a timeout as an error). `timeout` replaces the
+        socket timeout for this read and later ones (request() sets its own)."""
+        if timeout is not None:
+            self._socket.settimeout(timeout)
         try:
             return self._read_event()
         except (socket.timeout, TimeoutError):

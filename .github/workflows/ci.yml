@@ -109,6 +109,16 @@ jobs:
           --sidecar build-ci/bin/nats_sidecar
           --config config/example.yaml
 
+      # A 3-node cluster (failover from node 1 to a node learnt from connect_urls) and a TLS
+      # server (reconnect after a restart, a certificate for another host refused).
+      - name: Test cluster failover and TLS
+        if: matrix.gcc == 14
+        run: >-
+          python3 tests/integration_topology.py
+          --nats-server "${RUNNER_TEMP}/nats-server"
+          --sidecar build-ci/bin/nats_sidecar
+          --config config/example.yaml
+
   sanitizers:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
