@@ -75,6 +75,7 @@ the legacy single-connection config shape - they're rejected if the config file 
 | `-c, --config PATH` | Path to YAML config file |
 | `-a, --address HOST` | NATS server address |
 | `-p, --port PORT` | NATS server port |
+| `--server HOST[:PORT]` | NATS cluster member to connect to (repeatable); replaces `--address`/`--port`. The sidecar fails over between them, and also to any further members the server advertises |
 | `-i, --input-subject SUBJ` | Input NATS subject (repeatable: `-i a -i b` for multiple inputs) |
 | `-f, --format FMT` | Binary format (`msgpack`, `cbor`, `flexbuffers`, `zera`, `ion`, `bson`, `beve`, `arrow`); defaults to `arrow` (requires `columnar: true` on every connection - see "Arrow columnar input") |
 | `--output-format FMT` | Republish format for columnar batches, if different from `--format`; defaults to `msgpack` when `--format arrow` (see "Arrow columnar input") |
@@ -102,7 +103,7 @@ the legacy single-connection config shape - they're rejected if the config file 
 | `--publish-backpressure-timeout-ms MS` | NATS output backpressure timeout |
 | `--tls-cert PATH` | TLS client certificate (PEM file); needs `--tls-key` |
 | `--tls-key PATH` | TLS client key (PEM file); needs `--tls-cert` |
-| `--tls-ca PATH` | CA (PEM file) to verify the server with; any one of the three TLS options turns TLS on, and without `--tls-ca` the system trust store is used. The server certificate must match `--address` |
+| `--tls-ca PATH` | CA (PEM file) to verify the server with; any one of the three TLS options turns TLS on, and without `--tls-ca` the system trust store is used. The server certificate must match the configured host name |
 | `--stats-interval SECS` | Stats log interval in seconds |
 | `--stats-format FORMAT` | Stats log format: `text` (default), `json`, or `both` - see "Stats output" below |
 | `--log-level LEVEL` | Log level (`debug`, `info`, `warn`, `error`) |

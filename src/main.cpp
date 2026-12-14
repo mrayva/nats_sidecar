@@ -48,7 +48,11 @@ void set_log_level(const std::string& level) {
 
 void log_startup_banner(spdlog::logger& console, const sidecar::config& cfg) {
     console.info("nats_sidecar starting");
-    console.info("  server: {}:{}", cfg.nats_address, cfg.nats_port);
+    if (cfg.nats_servers.empty()) {
+        console.info("  server: {}:{}", cfg.nats_address, cfg.nats_port);
+    } else {
+        console.info("  servers: {}", fmt::join(cfg.nats_servers, ", "));
+    }
     console.info("  input:  {} (format={})", fmt::join(cfg.input_subjects, ", "), static_cast<int>(cfg.format));
     const char* engine_name = "betree";
     switch (cfg.engine) {
@@ -116,8 +120,12 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
 
     // Build NATS connect config
     nats_asio::connect_config nats_cfg;
-    nats_cfg.address = cfg.nats_address;
-    nats_cfg.port = cfg.nats_port;
+    if (cfg.nats_servers.empty()) {
+        nats_cfg.address = cfg.nats_address;
+        nats_cfg.port = cfg.nats_port;
+    } else {
+        nats_cfg.servers = cfg.nats_servers; // nats_asio fails over between these
+    }
 
     // TLS: the options are file paths; make_ssl_config reads them. (They used to be passed to
     // nats_asio as if they were the PEM contents, so TLS could never work, and TLS was only
@@ -131,8 +139,8 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     }
 
     // Callbacks
-    auto on_connected = [engine, console](nats_asio::iconnection& /*c*/) -> asio::awaitable<void> {
-        console->info("Connected to NATS");
+    auto on_connected = [engine, console](nats_asio::iconnection& c) -> asio::awaitable<void> {
+        console->info("Connected to NATS at {}", c.connected_server());
         co_return;
     };
 

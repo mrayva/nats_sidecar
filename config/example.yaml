@@ -2,6 +2,9 @@
 
 nats_address: "127.0.0.1"
 nats_port: 4222
+# For a NATS cluster, list its members instead (replaces nats_address/nats_port). The sidecar
+# fails over between them, and to any further members the server advertises:
+#   nats_servers: ["nats1:4222", "nats2:4222", "nats3:4222"]
 
 # Input: core NATS subjects carrying binary-encoded messages, all sharing
 # this file's one attribute schema below. Every message from every listed

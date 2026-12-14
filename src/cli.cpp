@@ -13,6 +13,7 @@ cxxopts::Options build_cli_options() {
     options.add_options()
         ("c,config", "Path to YAML config file", cxxopts::value<std::string>())
         ("a,address", "NATS server address", cxxopts::value<std::string>())
+        ("server", "NATS server HOST[:PORT] to connect to and fail over between (repeatable; replaces --address/--port)", cxxopts::value<std::vector<std::string>>())
         ("p,port", "NATS server port", cxxopts::value<uint16_t>())
         ("i,input-subject", "Input NATS subject (repeatable for multiple inputs; "
                              "replaces any config-file input_subjects entirely if given)",
@@ -106,6 +107,7 @@ std::optional<std::string> apply_cli_overrides(config& cfg, const cxxopts::Parse
 
     if (result.count("address"))              cfg.nats_address = result["address"].as<std::string>();
     if (result.count("port"))                 cfg.nats_port = result["port"].as<uint16_t>();
+    if (result.count("server"))               cfg.nats_servers = result["server"].as<std::vector<std::string>>();
     if (result.count("input-subject"))        cfg.input_subjects = result["input-subject"].as<std::vector<std::string>>();
     if (result.count("output-prefix"))        cfg.output_prefix = result["output-prefix"].as<std::string>();
     if (result.count("queue-group"))          cfg.input_queue_group = result["queue-group"].as<std::string>();

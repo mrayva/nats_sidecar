@@ -107,6 +107,10 @@ struct config {
     // NATS connection
     std::string nats_address = "127.0.0.1";
     uint16_t nats_port = 4222;
+    // NATS cluster members to connect to and fail over between ("host[:port]",
+    // "nats://host:port", ...). When non-empty it replaces nats_address/nats_port. Either way,
+    // further cluster members the server advertises are discovered and used for failover too.
+    std::vector<std::string> nats_servers;
     std::string tls_cert;
     std::string tls_key;
     std::string tls_ca;

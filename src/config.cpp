@@ -125,6 +125,7 @@ config load_config(const std::string& path) {
     // NATS connection
     if (auto n = root["nats_address"]) cfg.nats_address = n.as<std::string>();
     if (auto n = root["nats_port"])    cfg.nats_port = n.as<uint16_t>();
+    if (auto n = root["nats_servers"]) cfg.nats_servers = n.as<std::vector<std::string>>();
     if (auto n = root["tls_cert"])     cfg.tls_cert = n.as<std::string>();
     if (auto n = root["tls_key"])      cfg.tls_key  = n.as<std::string>();
     if (auto n = root["tls_ca"])       cfg.tls_ca   = n.as<std::string>();

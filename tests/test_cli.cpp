@@ -72,6 +72,20 @@ TEST(cli, apply_cli_overrides_applies_all_flags) {
     EXPECT_EQ(cfg.format, sidecar::binary_format::cbor);
 }
 
+TEST(cli, apply_cli_overrides_accepts_repeated_server_flags) {
+    auto options = sidecar::build_cli_options();
+    auto result = parse_args(options, {
+        "--server", "nats1:4222",
+        "--server", "nats://nats2:4223",
+    });
+    sidecar::config cfg;
+    auto err = sidecar::apply_cli_overrides(cfg, result);
+    ASSERT_FALSE(err.has_value()) << *err;
+    ASSERT_EQ(cfg.nats_servers.size(), 2u);
+    EXPECT_EQ(cfg.nats_servers[0], "nats1:4222");
+    EXPECT_EQ(cfg.nats_servers[1], "nats://nats2:4223");
+}
+
 TEST(cli, apply_cli_overrides_accepts_repeated_input_subject_flags) {
     auto options = sidecar::build_cli_options();
     auto result = parse_args(options, {

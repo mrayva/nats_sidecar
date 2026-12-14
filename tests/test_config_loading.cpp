@@ -55,10 +55,25 @@ attributes:
     // Defaults untouched by the file
     EXPECT_EQ(cfg.nats_address, "127.0.0.1");
     EXPECT_EQ(cfg.nats_port, 4222);
+    EXPECT_TRUE(cfg.nats_servers.empty());
     EXPECT_EQ(cfg.format, sidecar::binary_format::arrow);
     EXPECT_EQ(cfg.lease_bucket, "sidecar-leases");
     EXPECT_EQ(cfg.lease_ttl_seconds, 3600u);
     EXPECT_EQ(cfg.registry_bucket, "sidecar-subscriptions");
+}
+
+TEST(config_loading, parses_nats_servers_list) {
+    temp_yaml_file file(R"(
+nats_servers: ["nats1:4222", "nats2:4222", "tls://nats3:4443"]
+input_subjects: [sensor.data]
+attributes:
+  - name: temperature
+    type: float
+)");
+
+    auto cfg = sidecar::load_config(file.path());
+    ASSERT_EQ(cfg.nats_servers.size(), 3u);
+    EXPECT_EQ(cfg.nats_servers[2], "tls://nats3:4443");
 }
 
 TEST(config_loading, explicit_output_prefix_overrides_default) {
