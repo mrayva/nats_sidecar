@@ -457,3 +457,71 @@ TEST(lease_manager, reconcile_and_restore_look_up_leases_concurrently) {
         EXPECT_EQ(restarted.get_subscription(ids[i]).has_value(), i % 3 != 0) << "lease " << i;
     }
 }
+
+// Expired leases are dropped in chunks after all lookups finish, so a lease can be renewed after
+// its "not found" reply was handled but before its chunk is applied. The renewal must win.
+TEST(lease_manager, reconcile_keeps_a_lease_renewed_after_its_expiry_was_seen) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_manager sub_mgr(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
+
+    const std::string renewed_expr = "temperature > 1.5";
+    const uint64_t renewed_id = sub_mgr.subscribe(renewed_expr, "client-1");
+    ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(renewed_id, renewed_expr, "client-1")));
+    const uint64_t slow_id = sub_mgr.subscribe("temperature > 2.5", "client-1");
+    ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(slow_id, "temperature > 2.5", "client-1")));
+
+    // Both expired server-side. The slow lease's reply is held back long enough for the renewed
+    // lease's "not found" to be handled first; the client renews while it is held.
+    const auto renewed_kv = std::to_string(renewed_id) + ".client-1";
+    const auto slow_kv = std::to_string(slow_id) + ".client-1";
+    conn->kv_store.erase(sidecar_test::fake_connection::kv_key("leases", renewed_kv));
+    conn->kv_store.erase(sidecar_test::fake_connection::kv_key("leases", slow_kv));
+    bool renewed = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view key)
+        -> asio::awaitable<void> {
+        if (op != "get" || key != slow_kv) co_return;
+        asio::steady_timer t(ioc, std::chrono::milliseconds(50));
+        co_await t.async_wait(asio::use_awaitable);
+        renewed = true;
+        sub_mgr.subscribe(renewed_expr, "client-1");
+        EXPECT_TRUE(co_await lm.persist_lease(renewed_id, renewed_expr, "client-1"));
+    };
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm)));
+    conn->before_kv_reply = nullptr;
+    ASSERT_TRUE(renewed);
+
+    EXPECT_TRUE(sub_mgr.get_subscription(renewed_id).has_value())
+        << "a lease renewed before its expiry was applied must survive";
+    EXPECT_FALSE(sub_mgr.get_subscription(slow_id).has_value());
+}
+
+// More expired leases than one write chunk: all of them go, and the survivors stay.
+TEST(lease_manager, reconcile_removes_expired_leases_across_write_chunks) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::subscription_manager sub_mgr(sample_attributes(), "test.output", make_log());
+    sidecar::lease_manager lm(ioc, conn, sub_mgr, "leases", 60, 60, make_log());
+
+    constexpr std::size_t kLeases = 400;  // > 2 * lease_manager::kWriteChunk (128) expire
+    std::vector<uint64_t> ids;
+    for (std::size_t i = 0; i < kLeases; ++i) {
+        const std::string expr = "temperature > " + std::to_string(i) + ".5";
+        ids.push_back(sub_mgr.subscribe(expr, "client-1"));
+        ASSERT_TRUE(run_to_completion<bool>(ioc, lm.persist_lease(ids.back(), expr, "client-1")));
+    }
+    std::size_t expired = 0;
+    for (std::size_t i = 0; i < kLeases; ++i) {
+        if (i % 4 == 0) continue;  // every fourth survives
+        conn->kv_store.erase(sidecar_test::fake_connection::kv_key(
+            "leases", std::to_string(ids[i]) + ".client-1"));
+        ++expired;
+    }
+    ASSERT_TRUE(run_void_to_completion(ioc, sidecar::lease_manager_test_access::reconcile_once(lm),
+                                       std::chrono::seconds(20)));
+    EXPECT_EQ(sub_mgr.active_count(), kLeases - expired);
+    for (std::size_t i = 0; i < kLeases; ++i) {
+        EXPECT_EQ(sub_mgr.get_subscription(ids[i]).has_value(), i % 4 == 0) << "lease " << i;
+    }
+}

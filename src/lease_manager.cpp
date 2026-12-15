@@ -4,6 +4,7 @@
 #include <asio/this_coro.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
+#include <asio/post.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/use_awaitable.hpp>
 #include <nlohmann/json.hpp>
@@ -326,7 +327,15 @@ asio::awaitable<bool> lease_manager::restore_leases() {
         valid_keys.push_back(std::move(key));
     }
 
-    std::size_t restored = 0;
+    // Parse and validate every record as its reply arrives, but apply them afterwards in
+    // chunks (subscription_manager::restore_batch()) rather than one restore() per reply - see
+    // kWriteChunk's own comment.
+    struct pending_restore {
+        std::size_t key_index;
+        std::chrono::system_clock::time_point created;
+    };
+    std::vector<restore_request> requests;
+    std::vector<pending_restore> pending;
     co_await get_leases(valid_keys, [&](std::size_t i, nats_asio::kv_entry& entry,
                                         const nats_asio::status& get_status) {
         const std::string& key = valid_keys[i];
@@ -342,24 +351,39 @@ asio::awaitable<bool> lease_manager::restore_leases() {
                 std::string_view(entry.value.data(), entry.value.size()));
             if (record.value("deleted", false)) return;
             const auto version = record.at("version").get<int>();
-            const auto subscription_id = record.at("subscription_id").get<uint64_t>();
-            const auto client_id = record.at("client_id").get<std::string>();
-            const auto expression = record.at("expression").get<std::string>();
+            auto subscription_id = record.at("subscription_id").get<uint64_t>();
+            auto client_id = record.at("client_id").get<std::string>();
+            auto expression = record.at("expression").get<std::string>();
             if (version != 1 || subscription_id != key_subscription_id ||
                 client_id != key_client_id) {
                 throw std::runtime_error("record does not match its key");
             }
-            if (!m_sub_mgr.restore(subscription_id, expression, client_id)) {
-                throw std::runtime_error("record conflicts with another active lease");
-            }
-            const auto created = entry.created == std::chrono::system_clock::time_point{}
-                ? std::chrono::system_clock::now() : entry.created;
-            m_leases[key].expiry = created + std::chrono::seconds(m_ttl_seconds);
-            ++restored;
+            requests.push_back({subscription_id, std::move(expression), std::move(client_id)});
+            pending.push_back({i, entry.created});
         } catch (const std::exception& e) {
             m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, e.what());
         }
     });
+
+    std::size_t restored = 0;
+    for (std::size_t begin = 0; begin < requests.size(); begin += kWriteChunk) {
+        if (begin > 0) co_await yield_to_io();
+        const std::size_t end = std::min(begin + kWriteChunk, requests.size());
+        const auto outcomes = m_sub_mgr.restore_batch(
+            std::span<const restore_request>(requests).subspan(begin, end - begin));
+        for (std::size_t j = begin; j < end; ++j) {
+            const std::string& key = valid_keys[pending[j].key_index];
+            const auto& outcome = outcomes[j - begin];
+            if (!outcome.restored) {
+                m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, outcome.error);
+                continue;
+            }
+            const auto created = pending[j].created == std::chrono::system_clock::time_point{}
+                ? std::chrono::system_clock::now() : pending[j].created;
+            m_leases[key].expiry = created + std::chrono::seconds(m_ttl_seconds);
+            ++restored;
+        }
+    }
 
     m_log->info("lease_manager: restored {} active lease(s)", restored);
     co_return true;
@@ -379,6 +403,7 @@ asio::awaitable<void> lease_manager::reconcile_once() {
         seqs.push_back(lease.write_seq);
     }
 
+    std::vector<std::size_t> expired;  // indexes into keys/seqs: answered "not found"
     co_await get_leases(keys, [&](std::size_t i, nats_asio::kv_entry& entry,
                                   const nats_asio::status& status) {
         const std::string& key = keys[i];
@@ -400,15 +425,37 @@ asio::awaitable<void> lease_manager::reconcile_once() {
             return;
         }
 
-        uint64_t subscription_id = 0;
-        std::string client_id;
-        if (parse_lease_key(key, subscription_id, client_id)) {
-            m_log->info("lease_manager: lease expired/deleted for subscription {}, client '{}'",
-                        subscription_id, client_id);
-            m_sub_mgr.remove_lease(subscription_id, client_id);
-        }
-        m_leases.erase(it);
+        expired.push_back(i);
     });
+
+    // Drop the expired leases in chunks (subscription_manager::remove_lease_batch() - see
+    // kWriteChunk's own comment), yielding between them. Each is re-checked first: a lease can be
+    // renewed (or unsubscribed) after its "not found" reply was handled above, while later
+    // replies or an earlier chunk were awaited - same write_seq test as in the callback.
+    for (std::size_t begin = 0; begin < expired.size(); begin += kWriteChunk) {
+        if (begin > 0) co_await yield_to_io();
+        const std::size_t end = std::min(begin + kWriteChunk, expired.size());
+        std::vector<lease_ref> chunk;
+        chunk.reserve(end - begin);
+        for (std::size_t j = begin; j < end; ++j) {
+            const std::size_t i = expired[j];
+            auto it = m_leases.find(keys[i]);
+            if (it == m_leases.end() || it->second.write_seq != seqs[i]) continue;
+            uint64_t subscription_id = 0;
+            std::string client_id;
+            if (parse_lease_key(keys[i], subscription_id, client_id)) {
+                m_log->info("lease_manager: lease expired/deleted for subscription {}, "
+                            "client '{}'", subscription_id, client_id);
+                chunk.push_back({subscription_id, std::move(client_id)});
+            }
+            m_leases.erase(it);
+        }
+        if (!chunk.empty()) m_sub_mgr.remove_lease_batch(chunk);
+    }
+}
+
+asio::awaitable<void> lease_manager::yield_to_io() {
+    co_await asio::post(co_await asio::this_coro::executor, asio::use_awaitable);
 }
 
 asio::awaitable<void> lease_manager::cleanup_loop() {

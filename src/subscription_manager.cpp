@@ -163,7 +163,33 @@ bool subscription_manager::restore(uint64_t subscription_id,
                                    const std::string& expression,
                                    const std::string& client_id) {
     std::unique_lock lock(m_mutex);
+    return restore_locked(subscription_id, expression, client_id);
+}
 
+std::vector<restore_outcome> subscription_manager::restore_batch(
+    std::span<const restore_request> requests) {
+    std::vector<restore_outcome> outcomes(requests.size());
+    std::unique_lock lock(m_mutex);
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        const auto& r = requests[i];
+        try {
+            if (restore_locked(r.subscription_id, r.expression, r.client_id)) {
+                outcomes[i].restored = true;
+            } else {
+                outcomes[i].error = "record conflicts with another active lease";
+            }
+        } catch (const std::exception& e) {
+            // restore_locked() already left the engine consistent (rebuilt if needed) before
+            // rethrowing - the rest of the batch proceeds against valid state.
+            outcomes[i].error = e.what();
+        }
+    }
+    return outcomes;
+}
+
+bool subscription_manager::restore_locked(uint64_t subscription_id,
+                                          const std::string& expression,
+                                          const std::string& client_id) {
     auto expr_it = m_expr_to_id.find(expression);
     if (expr_it != m_expr_to_id.end()) {
         if (expr_it->second != subscription_id) return false;
@@ -200,7 +226,27 @@ bool subscription_manager::restore(uint64_t subscription_id,
 lease_removal subscription_manager::remove_lease(uint64_t subscription_id,
                                                  const std::string& client_id) {
     std::unique_lock lock(m_mutex);
+    return remove_lease_locked(subscription_id, client_id, nullptr);
+}
 
+std::vector<lease_removal> subscription_manager::remove_lease_batch(
+    std::span<const lease_ref> leases) {
+    std::vector<lease_removal> results;
+    results.reserve(leases.size());
+    std::unique_lock lock(m_mutex);
+    // An engine without incremental remove() rebuilds the whole tree per removal - once for the
+    // batch is enough, since nothing reads the tree until the lock is released.
+    bool needs_rebuild = false;
+    for (const auto& l : leases) {
+        results.push_back(remove_lease_locked(l.subscription_id, l.client_id, &needs_rebuild));
+    }
+    if (needs_rebuild) rebuild_tree_locked();
+    return results;
+}
+
+lease_removal subscription_manager::remove_lease_locked(uint64_t subscription_id,
+                                                        const std::string& client_id,
+                                                        bool* defer_rebuild) {
     subscription_info* sub = find_locked(subscription_id);
     if (sub == nullptr) return lease_removal::not_found;
 
@@ -219,7 +265,11 @@ lease_removal subscription_manager::remove_lease(uint64_t subscription_id,
                    subscription_id, removed_expression);
         erase_locked(subscription_id);
         --m_active_count;
-        remove_from_tree_locked(subscription_id);
+        if (defer_rebuild != nullptr && !m_tree->supports_remove()) {
+            *defer_rebuild = true;
+        } else {
+            remove_from_tree_locked(subscription_id);
+        }
         return lease_removal::fully_removed;
     }
 

@@ -583,3 +583,78 @@ TEST(subscription_manager, validate_expression_never_touches_live_state) {
         EXPECT_TRUE(tree->search(*sink).empty()) << "engine " << static_cast<int>(engine);
     }
 }
+
+// --- restore_batch()/remove_lease_batch(): many writes per lock hold ---
+
+namespace {
+std::vector<uint64_t> search_temperature(const sidecar::subscription_manager& mgr, double t) {
+    auto tree = mgr.acquire_tree();
+    auto sink = tree->make_event();
+    sink->with_float("temperature", t);
+    auto ids = tree->search(*sink);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+} // namespace
+
+TEST(subscription_manager, restore_batch_reports_each_request_and_keeps_going) {
+    sidecar::subscription_manager mgr(sample_attributes(), "test.output", make_log(),
+                                      sidecar::engine_type::pstree);
+    const std::vector<sidecar::restore_request> requests = {
+        {10, "temperature > 30.0", "client-1"},
+        {11, "temperature >", "client-1"},          // rejected by the engine
+        {12, "temperature > 30.0", "client-2"},     // same expression, different id: conflict
+        {10, "temperature > 30.0", "client-2"},     // second lease on id 10
+        {13, "temperature > 50.0", "client-1"},
+    };
+    const auto outcomes = mgr.restore_batch(requests);
+    ASSERT_EQ(outcomes.size(), requests.size());
+    EXPECT_TRUE(outcomes[0].restored);
+    EXPECT_FALSE(outcomes[1].restored);
+    EXPECT_FALSE(outcomes[1].error.empty());
+    EXPECT_FALSE(outcomes[2].restored);
+    EXPECT_EQ(outcomes[2].error, "record conflicts with another active lease");
+    EXPECT_TRUE(outcomes[3].restored);
+    EXPECT_TRUE(outcomes[4].restored);
+
+    EXPECT_EQ(mgr.active_count(), 2u);
+    EXPECT_EQ(mgr.get_subscription(10)->lease_holders.size(), 2u);
+    EXPECT_EQ(search_temperature(mgr, 60.0), (std::vector<uint64_t>{10, 13}));
+    EXPECT_EQ(search_temperature(mgr, 40.0), (std::vector<uint64_t>{10}));
+    // Ids advance past the highest restored one, as with restore().
+    EXPECT_GT(mgr.subscribe("temperature > 70.0", "client-1"), 13u);
+}
+
+// Same results as one remove_lease() per lease, for an engine with incremental remove (pstree)
+// and for ones that rebuild the tree instead - where the batch rebuilds once, at the end.
+class remove_lease_batch_engines : public ::testing::TestWithParam<sidecar::engine_type> {};
+
+TEST_P(remove_lease_batch_engines, matches_one_call_per_lease) {
+    sidecar::subscription_manager mgr(sample_attributes(), "test.output", make_log(), GetParam());
+    const uint64_t a = mgr.subscribe("temperature > 10.0", "client-1");
+    const uint64_t b = mgr.subscribe("temperature > 20.0", "client-1");
+    mgr.subscribe("temperature > 20.0", "client-2");
+    const uint64_t c = mgr.subscribe("temperature > 30.0", "client-1");
+
+    const std::vector<sidecar::lease_ref> leases = {
+        {a, "client-1"},    // last holder: removed
+        {b, "client-1"},    // client-2 still holds it
+        {999, "client-1"},  // never existed
+        {c, "client-1"},    // last holder: removed
+    };
+    const auto results = mgr.remove_lease_batch(leases);
+    EXPECT_EQ(results, (std::vector<sidecar::lease_removal>{
+                           sidecar::lease_removal::fully_removed,
+                           sidecar::lease_removal::still_active,
+                           sidecar::lease_removal::not_found,
+                           sidecar::lease_removal::fully_removed}));
+    EXPECT_EQ(mgr.active_count(), 1u);
+    EXPECT_FALSE(mgr.output_subject(a).has_value());
+    EXPECT_FALSE(mgr.output_subject(c).has_value());
+    EXPECT_EQ(search_temperature(mgr, 40.0), (std::vector<uint64_t>{b}));
+}
+
+INSTANTIATE_TEST_SUITE_P(engines, remove_lease_batch_engines,
+                         ::testing::Values(sidecar::engine_type::pstree,
+                                           sidecar::engine_type::atree,
+                                           sidecar::engine_type::betree));

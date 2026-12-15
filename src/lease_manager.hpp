@@ -102,6 +102,15 @@ private:
     asio::awaitable<void> get_leases(const std::vector<std::string>& keys,
                                      const lease_get_handler& on_result);
 
+    // Leases restored/removed per subscription_manager lock hold. Every write waits for the
+    // in-flight worker searches to drain and blocks new ones while it waits, and it runs on the
+    // I/O thread - so one write per lease made a mass expiry (or a large restore) cost one drain
+    // per lease and stall NATS I/O for each. A chunk pays one drain; between chunks,
+    // yield_to_io() lets workers and NATS traffic run. 128 is ~1 ms of pstree inserts
+    // (benchmarks/reload_latency_bench.cpp --write-batch).
+    static constexpr std::size_t kWriteChunk = 128;
+    static asio::awaitable<void> yield_to_io();
+
     asio::io_context& m_ioc;
     nats_asio::iconnection_sptr m_conn;
     subscription_manager& m_sub_mgr;

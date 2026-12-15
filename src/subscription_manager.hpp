@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -34,6 +35,27 @@ struct subscription_info {
 // endpoint (see sidecar.cpp's on_list_subscriptions_request()) isn't handed every other client's
 // own identifier just by asking "what's subscribed right now" - see that endpoint's own comment
 // for the full reasoning.
+// One persisted lease to restore (see subscription_manager::restore_batch()).
+struct restore_request {
+    uint64_t subscription_id;
+    std::string expression;
+    std::string client_id;
+};
+
+// restore_batch()'s per-request result: `error` is empty when the lease was restored, otherwise
+// why not - a conflict with already-restored state (restore() returning false) or the engine
+// rejecting the expression (restore() throwing).
+struct restore_outcome {
+    bool restored = false;
+    std::string error;
+};
+
+// One lease to drop (see subscription_manager::remove_lease_batch()).
+struct lease_ref {
+    uint64_t subscription_id;
+    std::string client_id;
+};
+
 struct subscription_summary {
     uint64_t id;
     std::string expression;
@@ -88,6 +110,15 @@ public:
 
     // Remove a specific client's lease from a subscription.
     lease_removal remove_lease(uint64_t subscription_id, const std::string& client_id);
+
+    // Batched restore()/remove_lease(): every request in one exclusive-lock hold, with results in
+    // request order. Each single-item call has to wait for every in-flight worker search to finish
+    // before it gets the lock (and holds back new ones meanwhile), so applying N writes one at a
+    // time costs N of those drains; a batch pays one. Keep batches small enough that the hold
+    // itself stays short (lease_manager uses kWriteChunk) and yield between them so workers - and,
+    // on the I/O thread, NATS traffic - get to run.
+    std::vector<restore_outcome> restore_batch(std::span<const restore_request> requests);
+    std::vector<lease_removal> remove_lease_batch(std::span<const lease_ref> leases);
 
     // Remove all leases for a subscription. Returns true if it existed.
     bool remove_subscription(uint64_t subscription_id);
@@ -175,6 +206,14 @@ private:
     // own supports_remove()/remove() doc comments for the full reasoning. Must be called with
     // m_mutex already held exclusively.
     void remove_from_tree_locked(uint64_t id);
+
+    // restore()/remove_lease() bodies, for the single and batched forms. m_mutex held exclusively.
+    bool restore_locked(uint64_t subscription_id, const std::string& expression,
+                        const std::string& client_id);
+    // `defer_rebuild` non-null: for an engine without incremental remove(), set it instead of
+    // rebuilding the tree here - the caller rebuilds once after its whole batch.
+    lease_removal remove_lease_locked(uint64_t subscription_id, const std::string& client_id,
+                                      bool* defer_rebuild);
 
     // Below: the array-vs-overflow-map split (see m_subscriptions_by_id's own comment for why
     // both exist) collapsed into one small set of helpers so subscribe()/restore()/remove_lease()/

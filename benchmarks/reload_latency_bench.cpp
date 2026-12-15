@@ -1,22 +1,24 @@
 // Reload-latency benchmark: how much does a bulk subscription load (or removal) stall matching?
 //
-// subscription_manager keeps ONE live matching engine behind a std::shared_mutex: worker threads
-// hold a shared_lock across each message's match (worker_pool.cpp's worker_loop() acquires it
-// once per message, i.e. per columnar batch of rows), and every subscribe()/restore()/
-// remove_subscription() takes a unique_lock for its own single insert or remove. A bulk load is
-// therefore many short exclusive holds, not one long one - this benchmark measures what that
-// actually costs both sides, using the real subscription_manager and the real engine:
+// subscription_manager keeps ONE live matching engine behind a writer-priority shared mutex:
+// worker threads hold a shared lock across each message's match (worker_pool.cpp's worker_loop()
+// acquires it once per message, i.e. per columnar batch of rows), and every subscribe()/
+// restore()/remove_lease() takes the exclusive lock for its own single insert or remove (the
+// *_batch() forms for a whole chunk). A bulk load is therefore many short exclusive holds, not
+// one long one - this benchmark measures what that actually costs both sides, using the real
+// subscription_manager and the real engine:
 //
 //   - match side: per-message latency (lock wait + populate + search of every row in the batch)
 //     seen by W worker threads matching continuously;
-//   - writer side: per-call latency of restore()/remove_subscription() (lock wait + mutation),
-//     which is what the single ASIO thread would see while doing a reload.
+//   - writer side: per-call latency of restore()/remove_lease() - or of one restore_batch()/
+//     remove_lease_batch() chunk with --write-batch - (lock wait + mutation), which is what the
+//     single ASIO thread would see while doing a reload.
 //
 // Phases (worker latency is tagged with the phase it STARTED in):
 //   base      K base subscriptions, no writer               - baseline at the small tree size
 //   load      writer restore()s R more subscriptions        - the reload
 //   steady    K+R subscriptions, no writer                  - baseline at the large tree size
-//   remove    writer remove_subscription()s the R           - the reverse
+//   remove    writer remove_lease()s the R                  - the reverse
 //
 // Compare `load` against BOTH `base` and `steady` (the tree grows during the load, so matching
 // itself gets slower independently of any locking). The workload is deliberately realistic-
@@ -26,7 +28,11 @@
 //
 // Usage: reload_latency_bench [--engine pstree|atree|betree] [--base K] [--reload R]
 //                             [--workers W] [--batch B] [--symbols S] [--phase-seconds T]
-//                             [--idle-us U] [--max-writer-seconds M] [--log-stdout]
+//                             [--idle-us U] [--max-writer-seconds M] [--write-batch N]
+//                             [--log-stdout]
+// --write-batch: apply N writes per lock hold via restore_batch()/remove_lease_batch(), yielding
+// between chunks (lease_manager's kWriteChunk path). Default 1 = one restore()/remove_lease()
+// per subscription.
 // --idle-us: each worker spins U microseconds between messages (models workers that aren't
 // saturated - real ones block on the input queue between messages). Default 0 = saturated.
 // --max-writer-seconds: the load/remove phases stop after M seconds even if incomplete (the
@@ -75,6 +81,7 @@ struct options {
     double phase_seconds = 3.0;
     double idle_us = 0.0;
     double max_writer_seconds = 30.0;
+    std::size_t write_batch = 1;
     bool log_stdout = false;
 };
 
@@ -250,9 +257,10 @@ bool parse(int argc, char** argv, options& o) {
         else if (a == "--phase-seconds") o.phase_seconds = std::stod(v);
         else if (a == "--idle-us") o.idle_us = std::stod(v);
         else if (a == "--max-writer-seconds") o.max_writer_seconds = std::stod(v);
+        else if (a == "--write-batch") o.write_batch = std::stoul(v);
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
     }
-    return o.batch > 0 && o.symbols > 0;  // workers 0: writer cost alone, no contention
+    return o.batch > 0 && o.symbols > 0 && o.write_batch > 0;  // workers 0: writer cost alone, no contention
 }
 
 }  // namespace
@@ -298,7 +306,8 @@ int main(int argc, char** argv) {
     timed_phase(kBase);
 
     // The single writer (the ASIO thread's role in the real sidecar), capped at
-    // max_writer_seconds per phase - returns how many calls completed.
+    // max_writer_seconds per phase. call(begin, end) applies items [begin, end) in one call;
+    // returns how many items completed.
     const auto writer_phase = [&](int ph, std::size_t count, auto&& call) {
         phase_now.store(ph, std::memory_order_release);
         const auto t0 = clock_type::now();
@@ -306,23 +315,43 @@ int main(int argc, char** argv) {
                                        std::chrono::duration<double>(o.max_writer_seconds));
         backoff_after.store(deadline.time_since_epoch().count(), std::memory_order_release);
         std::size_t done = 0;
-        for (; done < count; ++done) {
+        while (done < count) {
             const auto c0 = clock_type::now();
             if (c0 >= deadline) break;
-            call(done);
+            const std::size_t end = std::min(done + o.write_batch, count);
+            call(done, end);
             writer[ph].push_back(to_ns(clock_type::now() - c0));
+            done = end;
+            // lease_manager yields to the I/O loop between chunks; let waiting workers in.
+            if (o.write_batch > 1) std::this_thread::yield();
         }
         backoff_after.store(0, std::memory_order_release);
         phase_secs[ph] = std::chrono::duration<double>(clock_type::now() - t0).count();
         return done;
     };
 
-    const std::size_t loaded = writer_phase(kLoad, reload_exprs.size(), [&](std::size_t i) {
-        mgr.restore(o.base + i + 1, reload_exprs[i], "reload");
+    std::vector<sidecar::restore_request> restores;
+    std::vector<sidecar::lease_ref> removals;
+    restores.reserve(reload_exprs.size());
+    removals.reserve(reload_exprs.size());
+    for (std::size_t i = 0; i < reload_exprs.size(); ++i) {
+        restores.push_back({o.base + i + 1, reload_exprs[i], "reload"});
+        removals.push_back({o.base + i + 1, "reload"});
+    }
+    const std::size_t loaded = writer_phase(kLoad, restores.size(), [&](std::size_t b, std::size_t e) {
+        if (o.write_batch == 1) {
+            mgr.restore(restores[b].subscription_id, restores[b].expression, restores[b].client_id);
+        } else {
+            mgr.restore_batch(std::span<const sidecar::restore_request>(restores).subspan(b, e - b));
+        }
     });
     timed_phase(kSteady);
-    const std::size_t removed = writer_phase(kRemove, loaded, [&](std::size_t i) {
-        mgr.remove_subscription(o.base + i + 1);
+    const std::size_t removed = writer_phase(kRemove, loaded, [&](std::size_t b, std::size_t e) {
+        if (o.write_batch == 1) {
+            mgr.remove_lease(removals[b].subscription_id, removals[b].client_id);
+        } else {
+            mgr.remove_lease_batch(std::span<const sidecar::lease_ref>(removals).subspan(b, e - b));
+        }
     });
 
     phase_now.store(kDone, std::memory_order_release);
@@ -344,9 +373,9 @@ int main(int argc, char** argv) {
     // With --log-stdout, stdout carries the log lines (redirect it); results go to stderr.
     std::FILE* outf = o.log_stdout ? stderr : stdout;
     std::fprintf(outf,
-                 "engine=%s base=%zu reload=%zu workers=%u batch=%zu symbols=%zu log=%s "
+                 "engine=%s base=%zu reload=%zu workers=%u batch=%zu write_batch=%zu symbols=%zu log=%s "
                  "hw_threads=%u avg_matches_per_row=%.2f\n",
-                 engine, o.base, o.reload, o.workers, o.batch, o.symbols,
+                 engine, o.base, o.reload, o.workers, o.batch, o.write_batch, o.symbols,
                  o.log_stdout ? "stdout" : "null", std::thread::hardware_concurrency(),
                  messages ? static_cast<double>(matches) / static_cast<double>(messages * o.batch) : 0.0);
 
@@ -364,7 +393,8 @@ int main(int argc, char** argv) {
         auto s = summarize(merged[p]);
         emit(kPhaseNames[p], s, phase_secs[p]);
     }
-    std::fprintf(outf, "writer latency per call (lock wait + mutation), microseconds:\n");
+    std::fprintf(outf, "writer latency per call (%zu write(s) each; lock wait + mutation), "
+                       "microseconds:\n", o.write_batch);
     std::fprintf(outf, "  %-8s %10s %9s %9s %9s %10s %10s %12s\n", "phase", "calls", "mean",
                  "p50", "p99", "p99.9", "max", "calls/s");
     for (int p : {kLoad, kRemove}) {
