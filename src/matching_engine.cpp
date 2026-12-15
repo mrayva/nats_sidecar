@@ -908,7 +908,12 @@ private:
     // class's own destructor - see both the destructor's and insert()'s own comments for why
     // freeing any earlier is a real, confirmed use-after-free.
     std::vector<struct betree_sub*> m_parsed_subs;
-    static constexpr std::size_t kParsedSubRebuildThreshold = 4096;
+    // Small on purpose: the reset (fresh parsing tree + freeing every retained sub) runs inside
+    // insert(), i.e. under subscription_manager's exclusive lock, stalling every worker for its
+    // duration. At 4096 it cost ~6 ms per reset; at 128 it stays well under 1 ms, and a
+    // 100k-subscription load got faster overall (1.14 s -> 0.82 s, reload_latency_bench
+    // --workers 0), since the parsing tree no longer accumulates as much state between resets.
+    static constexpr std::size_t kParsedSubRebuildThreshold = 128;
     pstree::PSTDynamic m_pstd;
     // Built once from the constructor's own `attributes` (make_decimal_scales) - insert()'s own
     // ast_to_pstree_dnf() call needs this to promote a be-tree-parsed literal into the target
