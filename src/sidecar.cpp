@@ -217,13 +217,7 @@ void sidecar_engine::stop_workers() {
     if (m_stats_request_sub) m_stats_request_sub->cancel();
     if (m_list_subscriptions_sub) m_list_subscriptions_sub->cancel();
     if (m_lease_mgr) m_lease_mgr->stop();
-    if (m_stats_timer) {
-        std::error_code ec;
-        m_stats_timer->cancel(ec);
-        if (ec) {
-            m_log->debug("Failed to cancel stats timer: {}", ec.message());
-        }
-    }
+    if (m_stats_timer) m_stats_timer->cancel();
     if (m_worker_pool) {
         m_worker_pool->stop();
     }

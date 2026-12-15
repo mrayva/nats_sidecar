@@ -23,7 +23,7 @@ include(FetchContent)
 FetchContent_Declare(
     pstree
     GIT_REPOSITORY https://github.com/mrayva/pstree.git
-    GIT_TAG        917b6f62e0519fbd0b669021c4b5323ade9adbc0
+    GIT_TAG        8915bb15804d46cf92db0df404578e02de0d4df9
     SYSTEM
 )
 

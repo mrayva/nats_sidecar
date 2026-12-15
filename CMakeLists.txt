@@ -114,7 +114,7 @@ include(FetchContent)
 FetchContent_Declare(
     nats_asio
     GIT_REPOSITORY https://github.com/mrayva/nats_asio.git
-    GIT_TAG        0c92a6839751b48c47f7a08b7b5a44ca966280f2
+    GIT_TAG        ad88664689d61748b5fb9f55300655a0886abd67
     SYSTEM
 )
 # Disable nats_asio's own samples/tests - we only need the library
@@ -139,6 +139,10 @@ set(JSONCONS_BUILD_TESTS OFF CACHE BOOL "Disable jsoncons tests when vendored" F
 # deliberately rather than leaving it excluded, same call nats_asio's own
 # CMakeLists.txt made for nats_tool's --format beve.
 set(ZERIALIZE_ENABLE_BEVE ON CACHE BOOL "Enable BEVE (via glaze) for the sidecar's --format" FORCE)
+# The sidecar uses none of zerialize's tensor backends; without these each fresh configure
+# downloads xtl, xsimd, xtensor and Eigen for nothing.
+set(ZERIALIZE_ENABLE_XTENSOR OFF CACHE BOOL "The sidecar does not use zerialize's xtensor backend" FORCE)
+set(ZERIALIZE_ENABLE_EIGEN OFF CACHE BOOL "The sidecar does not use zerialize's Eigen backend" FORCE)
 FetchContent_Declare(
     zerialize
     GIT_REPOSITORY https://github.com/mrayva/zerialize.git

@@ -1,7 +1,7 @@
 {
   "name": "nats-sidecar",
   "version-string": "0.1.0",
-  "builtin-baseline": "194964eec5d5601aef90b456d553412f0b2b0ea5",
+  "builtin-baseline": "c3d02286b1bb3372a9fd90d7334029d16ad39901",
   "dependencies": [
     "asio",
     "concurrentqueue",

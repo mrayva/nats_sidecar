@@ -18,7 +18,7 @@ jobs:
   co-await-bindings:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: No structured bindings initialized by co_await
         run: python3 scripts/check_co_await_bindings.py
 
@@ -35,7 +35,7 @@ jobs:
       CXX: g++-${{ matrix.gcc }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Add Apache Arrow apt repository
         # libarrow-dev isn't in Ubuntu's own apt repos - confirmed directly (a bare
@@ -54,7 +54,7 @@ jobs:
           g++-${{ matrix.gcc }} ninja-build libarrow-dev
 
       - name: Set up vcpkg
-        uses: lukka/run-vcpkg@v11.6
+        uses: lukka/run-vcpkg@v11.7
         with:
           # Must track vcpkg.json's own builtin-baseline - lukka/run-vcpkg checks out this exact
           # commit's ports/versions database, and any dependency pinned to a version newer than
@@ -63,7 +63,7 @@ jobs:
           # confirmed via CI history: every push since the baseline was last bumped failed the
           # same way, "Configure" step, same root cause). Bump together with builtin-baseline,
           # every time - never independently.
-          vcpkgGitCommitId: 194964eec5d5601aef90b456d553412f0b2b0ea5
+          vcpkgGitCommitId: c3d02286b1bb3372a9fd90d7334029d16ad39901
 
       - name: Configure
         run: >-
@@ -136,7 +136,7 @@ jobs:
       CXX: g++-14
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Add Apache Arrow apt repository
         run: |
@@ -148,11 +148,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build libarrow-dev
 
       - name: Set up vcpkg
-        uses: lukka/run-vcpkg@v11.6
+        uses: lukka/run-vcpkg@v11.7
         with:
           # Must track vcpkg.json's own builtin-baseline - see the build-and-test job's identical
           # pin above for why.
-          vcpkgGitCommitId: 194964eec5d5601aef90b456d553412f0b2b0ea5
+          vcpkgGitCommitId: c3d02286b1bb3372a9fd90d7334029d16ad39901
 
       - name: Configure
         run: >-

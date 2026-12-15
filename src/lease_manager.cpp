@@ -480,10 +480,7 @@ asio::awaitable<void> lease_manager::cleanup_loop() {
 
 void lease_manager::stop() {
     if (m_stopping.exchange(true, std::memory_order_acq_rel)) return;
-    if (m_cleanup_timer) {
-        std::error_code ec;
-        m_cleanup_timer->cancel(ec);
-    }
+    if (m_cleanup_timer) m_cleanup_timer->cancel();
 }
 
 asio::awaitable<bool> lease_manager::start() {
