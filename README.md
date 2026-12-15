@@ -1947,20 +1947,55 @@ NATS input subject
        |
   ASIO I/O Thread ──────────────────────────────────────────
        |                                                    |
-  recv data msg                                subscribe/unsubscribe
-       |                                            |
-  copy payload                               mutex-protected write
-       |                                     rebuild tree if needed
-  enqueue to queue ──→ Worker Pool (N threads)      |
-                       dequeue payload        atomic_store(new snapshot)
-                       atomic_load(snapshot)
-                       deserialize + match
+  recv data msg                              subscribe/unsubscribe/lease reconcile
+       |                                                    |
+  copy payload                               exclusive lock: incremental insert/remove
+       |                                     on the one live matching engine
+  enqueue to queue ──→ Worker Pool (N threads)
+                       dequeue payload
+                       shared lock: deserialize + match
                        co_spawn publish ──→ ASIO thread publishes to NATS
 ```
 
 - The ASIO I/O thread handles all NATS network I/O and subscription control
-- Worker threads process messages in parallel using lock-free RCU snapshots of the matching engine (a-tree or be-tree)
+- Worker threads match messages in parallel against one live matching engine (pstree, a-tree or
+  be-tree), each holding a shared lock for one message's match
+- Subscription changes mutate that engine incrementally under the exclusive lock
 - NATS publishes are posted back to the ASIO thread via `co_spawn`
+
+### Subscription writes vs matching
+
+Subscription writes run on the I/O thread, so a write stuck waiting for the lock stalls all NATS
+I/O with it. Two consequences shape the code:
+
+- **The lock is writer-priority** (`src/writer_priority_shared_mutex.hpp`). `std::shared_mutex` on
+  glibc lets new readers in while a writer waits; with workers matching back to back, the writer
+  could wait indefinitely - 4 saturated workers starved a single `restore()` for a whole 10 s run.
+  Now a writer waits only for the messages already being matched, and holds back new ones.
+- **Bulk writes are chunked.** Every write still has to wait for in-flight matches to drain, so
+  one write per lease made a mass lease expiry or a large restore pay that drain once per lease.
+  `lease_manager` now applies restores and expiries 128 at a time
+  (`subscription_manager::restore_batch()`/`remove_lease_batch()`), yielding to the I/O loop
+  between chunks.
+
+Measured with `benchmarks/reload_latency_bench.cpp` (pstree, 10k base + 100k reloaded
+subscriptions, 100-row messages):
+
+| Workers | Writes per lock hold | Load 100k | Remove 100k | Match p99 while loading |
+|---|---:|---:|---:|---:|
+| 4, saturated | 1 | 59.7 s | 23.0 s | 2.6 ms |
+| 4, saturated | 128 | 1.6 s | 0.95 s | 3.9 ms |
+| 16, 500 µs idle between messages | 1 | 63.9 s | 25.8 s | 8.3 ms |
+| 16, 500 µs idle between messages | 128 | 2.1 s | 1.4 s | 4.4 ms |
+
+Match p99 at the full tree size with no writes is ~1.8-2.2 ms, so chunking costs some match
+latency for ~2 s instead of a minute. Remaining: as hash tables grow, an occasional single insert
+still holds the lock for 15-80 ms (rehash/reallocation, at ~40k-170k subscriptions).
+
+Run it with `-DSIDECAR_BUILD_BENCHMARKS=ON`, e.g.
+`build/bin/reload_latency_bench --workers 4 --reload 100000 --write-batch 128`; see the file's
+header comment for every option (`--idle-us` for unsaturated workers, `--workers 0` for the writer
+alone).
 
 ## Matching-engine benchmark: a-tree vs be-tree vs pstree
 
