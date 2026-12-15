@@ -271,6 +271,15 @@ if(SIDECAR_BUILD_BENCHMARKS)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     )
 
+    # Matching latency during a bulk subscription load/removal (shared_mutex contention between
+    # worker searches and single-subscription writes) - see the .cpp's own comment.
+    add_executable(reload_latency_bench benchmarks/reload_latency_bench.cpp)
+    target_link_libraries(reload_latency_bench PRIVATE sidecar_lib)
+    target_compile_options(reload_latency_bench PRIVATE ${SIDECAR_WARNING_FLAGS})
+    set_target_properties(reload_latency_bench PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+    )
+
     # Reusable perf-profiling target (isolates matching_engine::search() cost, zero I/O) and
     # cross-engine differential checker (real expressions + real sample rows, all three engines
     # must agree) - see each .cpp's own comment for what they're for and how to run them. Both
