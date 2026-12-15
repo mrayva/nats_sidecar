@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "matching_engine.hpp"
+#include "writer_priority_shared_mutex.hpp"
 #include <spdlog/spdlog.h>
 #include <cstdint>
 #include <memory>
@@ -111,10 +112,10 @@ public:
 
     private:
         friend class subscription_manager;
-        tree_read_guard(std::shared_lock<std::shared_mutex> lock, const matching_engine* tree)
+        tree_read_guard(std::shared_lock<writer_priority_shared_mutex> lock, const matching_engine* tree)
             : m_lock(std::move(lock)), m_tree(tree) {}
 
-        std::shared_lock<std::shared_mutex> m_lock;
+        std::shared_lock<writer_priority_shared_mutex> m_lock;
         const matching_engine* m_tree;
     };
 
@@ -208,7 +209,9 @@ private:
     // contention among writers by construction) take a unique_lock; readers (worker threads'
     // acquire_tree()/output_subject() calls) take a shared_lock, so concurrent searches across
     // worker threads remain exactly as concurrent as they were under the old RCU design.
-    mutable std::shared_mutex m_mutex;
+    // Writer-priority, not std::shared_mutex: glibc's default rwlock lets readers starve the
+    // writer indefinitely under steady matching load - see writer_priority_shared_mutex.hpp.
+    mutable writer_priority_shared_mutex m_mutex;
 
     // Needed to rebuild the tree from scratch (rebuild_tree_locked()) and to construct a fresh
     // one at startup.
