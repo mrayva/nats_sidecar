@@ -2,6 +2,7 @@
 #include "event_bridge.hpp"
 #include "config.hpp"
 #include "subscription_manager.hpp"
+#include "recording_event_sink.hpp"
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/null_sink.h>
@@ -558,6 +559,51 @@ TEST(arrow_columnar_rows, date32_column_throws) {
 }
 
 // --- Full pipeline: deserialize_and_match_columnar with format=arrow ---
+
+// populate_event_planned() (the columnar fast path, walking ArrowColumnarRows::cells() by
+// position) must push exactly what populate_event() (by-name lookup) pushes: columns in another
+// order than the schema, an unknown column, nulls, a decimal rescaled to the attribute's scale,
+// and a repeated column name, which carries the FIRST such column's value as operator[] does.
+TEST(event_bridge_arrow, planned_population_matches_populate_event) {
+    std::vector<sidecar::attribute_def> defs = {
+        {"qty",    sidecar::attribute_type::integer},
+        {"amount", sidecar::attribute_type::decimal, 4},
+        {"price",  sidecar::attribute_type::float_val},
+        {"symbol", sidecar::attribute_type::string},
+    };
+    sidecar::attribute_schema schema(defs);
+    auto stream = build_arrow_ipc_stream(
+        {"note", "price", "amount", "symbol", "qty", "price"},
+        {string_array({std::string("n0"), std::string("n1"), std::nullopt}),
+         double_array({1.5, std::nullopt, 3.25}),
+         decimal128_array({std::string("123.45"), std::nullopt, std::string("-0.01")}, 10, 2),
+         string_array({std::string("AAPL"), std::nullopt, std::string("MSFT")}),
+         int64_array({10, 20, std::nullopt}),
+         double_array({100.0, 200.0, 300.0})});
+    auto log = make_log();
+
+    std::vector<std::vector<std::string>> by_name, planned;
+    sidecar::ArrowColumnarRows rows_a(as_span(stream));
+    for (auto&& row : rows_a) {
+        sidecar_test::recording_event_sink sink;
+        EXPECT_TRUE(sidecar::populate_event(sink, schema, row, log));
+        by_name.push_back(sink.calls);
+    }
+    sidecar::ArrowColumnarRows rows_b(as_span(stream));
+    const auto plan = sidecar::plan_columns(schema, rows_b);
+    for (auto&& row : rows_b) {
+        sidecar_test::recording_event_sink sink;
+        EXPECT_TRUE(sidecar::populate_event_planned(sink, plan, row, log));
+        planned.push_back(sink.calls);
+    }
+
+    ASSERT_EQ(by_name.size(), 3u);
+    EXPECT_EQ(planned, by_name);
+    // Not vacuous: row 0 as populate_event() has always pushed it (123.45 at scale 4 = 1234500).
+    EXPECT_EQ(by_name[0], (std::vector<std::string>{
+        "float price=1.5", "decimal amount=1234500:0:0:0:", "string symbol=AAPL", "int qty=10",
+        "float price=1.5"}));
+}
 
 TEST(event_bridge_arrow, arrow_input_msgpack_output_matches_and_decodes) {
     std::vector<sidecar::attribute_def> defs = {{"value", sidecar::attribute_type::integer}};

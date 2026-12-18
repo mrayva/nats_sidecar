@@ -1,6 +1,7 @@
 #include "event_bridge.hpp"
 #include "config.hpp"
 #include "subscription_manager.hpp"
+#include "recording_event_sink.hpp"
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/null_sink.h>
@@ -370,6 +371,82 @@ TEST(event_bridge_columnar, matches_multiple_rows_independently_across_all_suppo
         *snap, schema, sidecar::binary_format::ion, id);
     check_columnar_multi_row_match<zerialize::Beve>(
         *snap, schema, sidecar::binary_format::beve, id);
+}
+
+// --- populate_event_planned (the columnar fast path) against populate_event ---
+
+namespace {
+
+// Runs every row of `payload` through populate_event() and, on a second pass over the same
+// bytes, through populate_event_planned() with a plan built once for the batch; returns both
+// call logs per row.
+template <typename Protocol>
+std::pair<std::vector<std::vector<std::string>>, std::vector<std::vector<std::string>>>
+populate_both_ways(const zerialize::dyn::Value& payload, const sidecar::attribute_schema& schema) {
+    auto buf = zerialize::serialize<Protocol>(payload);
+    typename Protocol::Deserializer reader(std::span<const uint8_t>(buf.data(), buf.size()));
+    auto log = make_log();
+
+    std::vector<std::vector<std::string>> by_name, planned;
+    auto rows_a = zerialize::columnar_rows(reader);
+    for (auto&& row : rows_a) {
+        sidecar_test::recording_event_sink sink;
+        EXPECT_TRUE(sidecar::populate_event(sink, schema, row, log));
+        by_name.push_back(sink.calls);
+    }
+    auto rows_b = zerialize::columnar_rows(reader);
+    const auto plan = sidecar::plan_columns(schema, rows_b);
+    for (auto&& row : rows_b) {
+        sidecar_test::recording_event_sink sink;
+        EXPECT_TRUE(sidecar::populate_event_planned(sink, plan, row, log));
+        planned.push_back(sink.calls);
+    }
+    return {by_name, planned};
+}
+
+} // namespace
+
+// Columns in another order than the schema, a column the schema doesn't know, values of the
+// wrong type, NaN, an integer in a float column, a list column, and a repeated column name
+// (which, like reader[name], must carry the FIRST such column's value).
+TEST(event_bridge_columnar, planned_population_matches_populate_event) {
+    std::vector<sidecar::attribute_def> defs = {
+        {"flag",   sidecar::attribute_type::boolean},
+        {"qty",    sidecar::attribute_type::integer},
+        {"price",  sidecar::attribute_type::float_val},
+        {"symbol", sidecar::attribute_type::string},
+        {"tags",   sidecar::attribute_type::string_list},
+    };
+    sidecar::attribute_schema schema(defs);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    using zerialize::dyn::array;
+    auto payload = zerialize::dyn::map({
+        {"note",   array({std::string("a"), std::string("b"), std::string("c")})},
+        {"price",  array({1.5, nan, 7})},
+        {"symbol", array({std::string("AAPL"), 3, std::string("MSFT")})},
+        {"qty",    array({10, std::string("x"), -4})},
+        {"flag",   array({true, false, 1})},
+        {"price",  array({100.0, 200.0, 300.0})},
+        {"tags",   array({array({std::string("t1"), std::string("t2")}), array({}),
+                          std::string("not-a-list")})},
+    });
+
+    auto [msgpack_by_name, msgpack_planned] = populate_both_ways<zerialize::MsgPack>(payload, schema);
+    ASSERT_EQ(msgpack_by_name.size(), 3u);
+    EXPECT_EQ(msgpack_planned, msgpack_by_name);
+    // Not vacuous: row 0 as populate_event() has always pushed it.
+    EXPECT_EQ(msgpack_by_name[0], (std::vector<std::string>{
+        "float price=1.5", "string symbol=AAPL", "int qty=10", "bool flag=true",
+        "float price=1.5", "string_list tags=t1,t2,"}));
+    // Row 1: NaN, a number in a string column, a string in an integer column.
+    EXPECT_EQ(msgpack_by_name[1], (std::vector<std::string>{
+        "undefined price=", "undefined symbol=", "undefined qty=", "bool flag=false",
+        "undefined price=", "string_list tags="}));
+
+    auto [cbor_by_name, cbor_planned] = populate_both_ways<zerialize::CBOR>(payload, schema);
+    ASSERT_EQ(cbor_by_name.size(), 3u);
+    EXPECT_EQ(cbor_planned, cbor_by_name);
 }
 
 // --- count_match_columnar_batch (the count-only sibling, pstree-only) ---

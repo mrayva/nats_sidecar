@@ -485,6 +485,32 @@ public:
     std::span<const std::string_view> mapKeys() const { return key_views_; }
     bool contains(std::string_view key) const { return find_index(key).has_value(); }
 
+    // The current row's (key, cell) pairs in column order, like zerialize::ColumnarRows<V>'s
+    // own mapEntries(): lets a caller walk a row by column position instead of looking each
+    // column up by name (populate_event_planned() in event_bridge.hpp). Deliberately not named
+    // mapEntries(): zerialize::write_value() switches to mapEntries() when a reader has one,
+    // which would change how serialize_row() republishes a row with a repeated column name
+    // (each column's own value instead of the first one's, as operator[] gives).
+    struct Entry { std::string_view key; ArrowCellView value; };
+    class EntriesView {
+    public:
+        explicit EntriesView(const ArrowColumnarRows& self) : self_(&self) {}
+        struct iterator {
+            const ArrowColumnarRows* self;
+            std::size_t i;
+            Entry operator*() const {
+                return Entry{self->key_views_[i], ArrowCellView(self->columns_[i], self->row_)};
+            }
+            iterator& operator++() { ++i; return *this; }
+            friend bool operator==(const iterator& a, const iterator& b) { return a.i == b.i; }
+        };
+        iterator begin() const { return iterator{self_, 0}; }
+        iterator end()   const { return iterator{self_, self_->key_views_.size()}; }
+    private:
+        const ArrowColumnarRows* self_;
+    };
+    EntriesView cells() const { return EntriesView(*this); }
+
     ArrowCellView operator[](std::string_view key) const {
         auto idx = find_index(key);
         if (!idx) {

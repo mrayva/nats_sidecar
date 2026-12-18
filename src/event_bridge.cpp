@@ -91,10 +91,16 @@ std::optional<std::vector<row_match>> match_columnar_batch(
     const bool reuse_event = tree.reuses_events();
     std::unique_ptr<event_sink> reused_event = reuse_event ? tree.make_event() : nullptr;
 
+    // Resolve the schema against this batch's columns once, not once per row (see
+    // plan_columns()'s own comment in event_bridge.hpp).
+    const column_plan plan = plan_columns(schema, rows);
+
     auto process_row = [&](std::size_t i, auto&& row) -> bool {
-        auto matches = reuse_event
-            ? match_message(tree, schema, row, *reused_event, log)
-            : match_message(tree, schema, row, log);
+        std::unique_ptr<event_sink> fresh_event = reuse_event ? nullptr : tree.make_event();
+        event_sink& event = reuse_event ? *reused_event : *fresh_event;
+        auto matches = populate_event_planned(event, plan, row, log)
+            ? search_populated(tree, event, log)
+            : std::nullopt;
         if (!matches) {
             // One row's match failed outright (not just "no match") - treat
             // the whole batch as poisoned, matching deserialize_and_match's
@@ -176,15 +182,18 @@ std::optional<columnar_count_estimate> count_columnar_rows_batch(
 {
     const bool reuse_event = tree.reuses_events();
     std::unique_ptr<event_sink> reused_event = reuse_event ? tree.make_event() : nullptr;
+    const column_plan plan = plan_columns(schema, rows);
 
     columnar_count_estimate estimate;
     std::size_t row_count = 0;
 
     auto process_row = [&](std::size_t i, auto&& row) -> bool {
         ++row_count;
-        auto count = reuse_event
-            ? count_message(tree, schema, row, *reused_event, log)
-            : count_message(tree, schema, row, log);
+        std::unique_ptr<event_sink> fresh_event = reuse_event ? nullptr : tree.make_event();
+        event_sink& event = reuse_event ? *reused_event : *fresh_event;
+        auto count = populate_event_planned(event, plan, row, log)
+            ? count_populated(tree, event, log)
+            : std::nullopt;
         if (!count) {
             // Mirrors match_columnar_batch()'s own "poison the whole batch" contract on a
             // row-level failure - same per-message (not per-row) failure granularity as every

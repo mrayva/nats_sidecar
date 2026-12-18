@@ -60,6 +60,120 @@ struct attribute_schema {
     }
 };
 
+// Converts one field's value per its schema type and hands it to `builder` - the per-field half
+// of populate_event() below, shared with populate_event_planned() so row mode and the columnar
+// fast path convert values identically. `decimal_scale` is the attribute's decimalScaleFor() and
+// matters only for attribute_type::decimal.
+template <typename Value>
+void populate_value(
+    event_sink& builder,
+    attribute_type type,
+    std::optional<std::int32_t> decimal_scale,
+    std::string_view key_sv,
+    const Value& value,
+    const std::shared_ptr<spdlog::logger>& log)
+{
+    try {
+        switch (type) {
+            case attribute_type::boolean:
+                if (value.isBool()) {
+                    builder.with_boolean(key_sv, value.asBool());
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+
+            case attribute_type::integer:
+                if (value.isInt() || value.isUInt()) {
+                    builder.with_integer(key_sv, value.asInt64());
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+
+            case attribute_type::float_val:
+                if (value.isFloat()) {
+                    // NaN is treated as absent: it has no position in an ordering, and
+                    // pstree's key encoding rejects it outright - passing it through made
+                    // search() throw, failing the whole message (or columnar batch).
+                    double d = value.asDouble();
+                    if (std::isnan(d)) {
+                        builder.with_undefined(key_sv);
+                    } else {
+                        builder.with_float(key_sv, d);
+                    }
+                } else if (value.isInt() || value.isUInt()) {
+                    builder.with_float(key_sv, static_cast<double>(value.asInt64()));
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+
+            case attribute_type::string:
+                if (value.isString()) {
+                    builder.with_string(key_sv, value.asStringView());
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+
+            case attribute_type::decimal:
+                // Only ArrowColumnarRows's own cell view has isDecimal()/asDecimal() - no
+                // other Reader (every pg_zerialize-backed format) has a native decimal
+                // concept at all (see arrow_columnar_rows.hpp's own header comment). This
+                // populate_value() template is instantiated once per value type, so the
+                // `if constexpr` guard is load-bearing, not decorative: without it, this
+                // switch case would fail to COMPILE for every non-Arrow Reader, not just
+                // fail at runtime - same idiom zerialize's own translate.hpp already uses
+                // for raw_copy_safe()/mapEntries()/elements(), confirmed before relying on
+                // it here too.
+                if constexpr (requires (std::int32_t s) { value.isDecimal(); value.asDecimal(s); }) {
+                    if (decimal_scale && value.isDecimal()) {
+                        builder.with_decimal(key_sv, value.asDecimal(*decimal_scale));
+                    } else {
+                        builder.with_undefined(key_sv);
+                    }
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+
+            case attribute_type::string_list:
+                if (value.isArray()) {
+                    std::vector<std::string> list;
+                    auto sz = value.arraySize();
+                    list.reserve(sz);
+                    for (size_t i = 0; i < sz; ++i) {
+                        auto elem = value[i];
+                        if (elem.isString()) list.emplace_back(elem.asString());
+                    }
+                    builder.with_string_list(key_sv, list);
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+
+            case attribute_type::integer_list:
+                if (value.isArray()) {
+                    std::vector<int64_t> list;
+                    auto sz = value.arraySize();
+                    list.reserve(sz);
+                    for (size_t i = 0; i < sz; ++i) {
+                        auto elem = value[i];
+                        if (elem.isInt() || elem.isUInt()) list.push_back(elem.asInt64());
+                    }
+                    builder.with_integer_list(key_sv, list);
+                } else {
+                    builder.with_undefined(key_sv);
+                }
+                break;
+        }
+    } catch (const std::exception& e) {
+        if (log) log->debug("event_bridge: failed to extract field '{}': {}", key_sv, e.what());
+        try { builder.with_undefined(key_sv); } catch (...) {}
+    }
+}
+
 // Populate an event_sink from a zerialize reader using the schema.
 template <typename Reader>
 bool populate_event(
@@ -86,110 +200,117 @@ bool populate_event(
         if (!type_opt) continue;
 
         auto value = reader[key_sv];
-
-        try {
-            switch (*type_opt) {
-                case attribute_type::boolean:
-                    if (value.isBool()) {
-                        builder.with_boolean(key_sv, value.asBool());
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-
-                case attribute_type::integer:
-                    if (value.isInt() || value.isUInt()) {
-                        builder.with_integer(key_sv, value.asInt64());
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-
-                case attribute_type::float_val:
-                    if (value.isFloat()) {
-                        // NaN is treated as absent: it has no position in an ordering, and
-                        // pstree's key encoding rejects it outright - passing it through made
-                        // search() throw, failing the whole message (or columnar batch).
-                        double d = value.asDouble();
-                        if (std::isnan(d)) {
-                            builder.with_undefined(key_sv);
-                        } else {
-                            builder.with_float(key_sv, d);
-                        }
-                    } else if (value.isInt() || value.isUInt()) {
-                        builder.with_float(key_sv, static_cast<double>(value.asInt64()));
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-
-                case attribute_type::string:
-                    if (value.isString()) {
-                        builder.with_string(key_sv, value.asStringView());
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-
-                case attribute_type::decimal:
-                    // Only ArrowColumnarRows's own cell view has isDecimal()/asDecimal() - no
-                    // other Reader (every pg_zerialize-backed format) has a native decimal
-                    // concept at all (see arrow_columnar_rows.hpp's own header comment). This
-                    // populate_event() template is instantiated once per Reader type, so the
-                    // `if constexpr` guard is load-bearing, not decorative: without it, this
-                    // switch case would fail to COMPILE for every non-Arrow Reader, not just
-                    // fail at runtime - same idiom zerialize's own translate.hpp already uses
-                    // for raw_copy_safe()/mapEntries()/elements(), confirmed before relying on
-                    // it here too.
-                    if constexpr (requires (std::int32_t s) { value.isDecimal(); value.asDecimal(s); }) {
-                        auto scale = schema.decimalScaleFor(key_sv);
-                        if (scale && value.isDecimal()) {
-                            builder.with_decimal(key_sv, value.asDecimal(*scale));
-                        } else {
-                            builder.with_undefined(key_sv);
-                        }
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-
-                case attribute_type::string_list:
-                    if (value.isArray()) {
-                        std::vector<std::string> list;
-                        auto sz = value.arraySize();
-                        list.reserve(sz);
-                        for (size_t i = 0; i < sz; ++i) {
-                            auto elem = value[i];
-                            if (elem.isString()) list.emplace_back(elem.asString());
-                        }
-                        builder.with_string_list(key_sv, list);
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-
-                case attribute_type::integer_list:
-                    if (value.isArray()) {
-                        std::vector<int64_t> list;
-                        auto sz = value.arraySize();
-                        list.reserve(sz);
-                        for (size_t i = 0; i < sz; ++i) {
-                            auto elem = value[i];
-                            if (elem.isInt() || elem.isUInt()) list.push_back(elem.asInt64());
-                        }
-                        builder.with_integer_list(key_sv, list);
-                    } else {
-                        builder.with_undefined(key_sv);
-                    }
-                    break;
-            }
-        } catch (const std::exception& e) {
-            if (log) log->debug("event_bridge: failed to extract field '{}': {}", key_sv, e.what());
-            try { builder.with_undefined(key_sv); } catch (...) {}
-        }
+        auto scale = *type_opt == attribute_type::decimal ? schema.decimalScaleFor(key_sv)
+                                                          : std::nullopt;
+        populate_value(builder, *type_opt, scale, key_sv, value, log);
     }
 
     return true;
+}
+
+// The schema resolved against one columnar batch's columns, once per batch instead of once per
+// (row, column): every row of a batch has the same columns in the same order (both
+// zerialize::ColumnarRows and ArrowColumnarRows fix them at construction), so the per-cell
+// schema hash lookup and the reader's by-name column search populate_event() does are the same
+// answer every row. Indexed by column position; nullopt for a column the schema doesn't know.
+struct planned_column {
+    attribute_type type;
+    std::optional<std::int32_t> decimal_scale;
+    // The column whose value this one carries. Normally itself; for a repeated column name, the
+    // first column with that name - what reader[name] (and so populate_event()) returns.
+    std::size_t source;
+};
+using column_plan = std::vector<std::optional<planned_column>>;
+
+template <typename Rows>
+column_plan plan_columns(const attribute_schema& schema, const Rows& rows) {
+    auto keys = rows.mapKeys();
+    column_plan plan(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        auto type = schema.lookup(keys[i]);
+        if (!type) continue;
+        std::size_t source = i;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (keys[j] == keys[i]) { source = j; break; }
+        }
+        auto scale = *type == attribute_type::decimal ? schema.decimalScaleFor(keys[i])
+                                                      : std::nullopt;
+        plan[i] = planned_column{*type, scale, source};
+    }
+    return plan;
+}
+
+// populate_event() for one row of a columnar batch, using a plan_columns() plan built from the
+// same batch: walks the row's cells in column order (mapEntries(), or ArrowColumnarRows::cells())
+// instead of looking every column up by name. Pushes exactly what populate_event() would, in the
+// same order.
+template <typename Row>
+bool populate_event_planned(
+    event_sink& builder,
+    const column_plan& plan,
+    Row& row,
+    const std::shared_ptr<spdlog::logger>& log)
+{
+    if (!row.isMap()) {
+        if (log) log->debug("event_bridge: payload is not a map");
+        return false;
+    }
+
+    auto entries = [&row]() -> decltype(auto) {
+        if constexpr (requires { row.cells(); }) return row.cells();      // ArrowColumnarRows
+        else return row.mapEntries();                                     // zerialize ColumnarRows
+    };
+    std::size_t i = 0;
+    for (auto&& entry : entries()) {
+        const auto& column = plan[i];
+        if (column) {
+            if (column->source == i) {
+                populate_value(builder, column->type, column->decimal_scale, entry.key,
+                               entry.value, log);
+            } else {
+                // A repeated column name: carry the first such column's value, as
+                // reader[name] does. Rare enough to look up by name.
+                auto value = row[entry.key];
+                populate_value(builder, column->type, column->decimal_scale, entry.key, value,
+                               log);
+            }
+        }
+        ++i;
+    }
+    return true;
+}
+
+// The search() half of match_message(): runs an already-populated event against `tree`,
+// recording match timing. Shared with the columnar fast path (match_columnar_batch()).
+inline std::optional<std::vector<uint64_t>> search_populated(
+    const matching_engine& tree,
+    event_sink& event,
+    const std::shared_ptr<spdlog::logger>& log)
+{
+    const std::uint64_t cycles_start = read_cycles();
+    try {
+        auto result = tree.search(event);
+        record_match_cycles(read_cycles() - cycles_start);
+        return result;
+    } catch (const std::exception& e) {
+        record_match_cycles(read_cycles() - cycles_start);
+        if (log) log->warn("event_bridge: matching engine search failed: {}", e.what());
+        return std::nullopt;
+    }
+}
+
+// The search_count() half of count_message() below, likewise shared with the columnar path.
+inline std::optional<std::size_t> count_populated(
+    const matching_engine& tree,
+    event_sink& event,
+    const std::shared_ptr<spdlog::logger>& log)
+{
+    try {
+        return tree.search_count(event);
+    } catch (const std::exception& e) {
+        if (log) log->warn("event_bridge: matching engine search_count failed: {}", e.what());
+        return std::nullopt;
+    }
 }
 
 // Match a deserialized message against all active subscriptions, using a
@@ -210,17 +331,7 @@ std::optional<std::vector<uint64_t>> match_message(
     if (!populate_event(event, schema, reader, log)) {
         return std::nullopt;
     }
-
-    const std::uint64_t cycles_start = read_cycles();
-    try {
-        auto result = tree.search(event);
-        record_match_cycles(read_cycles() - cycles_start);
-        return result;
-    } catch (const std::exception& e) {
-        record_match_cycles(read_cycles() - cycles_start);
-        if (log) log->warn("event_bridge: matching engine search failed: {}", e.what());
-        return std::nullopt;
-    }
+    return search_populated(tree, event, log);
 }
 
 // Convenience overload: makes its own one-shot event_sink. Fine for a
@@ -260,13 +371,7 @@ std::optional<std::size_t> count_message(
     if (!populate_event(event, schema, reader, log)) {
         return std::nullopt;
     }
-
-    try {
-        return tree.search_count(event);
-    } catch (const std::exception& e) {
-        if (log) log->warn("event_bridge: matching engine search_count failed: {}", e.what());
-        return std::nullopt;
-    }
+    return count_populated(tree, event, log);
 }
 
 // Convenience overload, mirrors match_message()'s own: makes its own one-shot event_sink.
