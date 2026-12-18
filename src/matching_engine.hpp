@@ -105,6 +105,26 @@ public:
     // literal promotion) - this call never rescales.
     virtual void with_decimal(std::string_view name, const pstree::Int256& value) = 0;
     virtual void with_undefined(std::string_view name) = 0;
+
+    // The same values, for a caller that already knows the attribute's engine slot
+    // (matching_engine::attribute_slot(name), resolved once - event_bridge.hpp's column plan
+    // does this once per columnar batch). An engine that numbers its attributes uses the slot
+    // and skips looking the name up; the defaults just forward to the by-name calls.
+    virtual void with_boolean_at(std::size_t, std::string_view name, bool value) {
+        with_boolean(name, value);
+    }
+    virtual void with_integer_at(std::size_t, std::string_view name, int64_t value) {
+        with_integer(name, value);
+    }
+    virtual void with_float_at(std::size_t, std::string_view name, double value) {
+        with_float(name, value);
+    }
+    virtual void with_string_at(std::size_t, std::string_view name, std::string_view value) {
+        with_string(name, value);
+    }
+    virtual void with_decimal_at(std::size_t, std::string_view name, const pstree::Int256& value) {
+        with_decimal(name, value);
+    }
 };
 
 // Engine-agnostic boolean-expression matching tree. Rebuilt fresh from
@@ -156,6 +176,13 @@ public:
     // silently indistinguishable from "genuinely zero matches". Defaults false for every engine
     // but pstree.
     virtual bool supports_count() const { return false; }
+
+    // The slot an event_sink's with_*_at() calls take for attribute `name`, or nullopt if this
+    // engine doesn't number its attributes (the default) or doesn't index `name`; a caller
+    // then uses the by-name calls. Fixed for the engine's lifetime.
+    virtual std::optional<std::size_t> attribute_slot(std::string_view) const {
+        return std::nullopt;
+    }
 
     // Counts matches for `event` without materializing which ids matched - a cheaper
     // alternative to search() for a caller that only needs the COUNT right now (e.g. to decide

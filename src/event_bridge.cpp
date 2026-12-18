@@ -93,7 +93,7 @@ std::optional<std::vector<row_match>> match_columnar_batch(
 
     // Resolve the schema against this batch's columns once, not once per row (see
     // plan_columns()'s own comment in event_bridge.hpp).
-    const column_plan plan = plan_columns(schema, rows);
+    const column_plan plan = plan_columns(schema, tree, rows);
 
     auto process_row = [&](std::size_t i, auto&& row) -> bool {
         std::unique_ptr<event_sink> fresh_event = reuse_event ? nullptr : tree.make_event();
@@ -182,7 +182,7 @@ std::optional<columnar_count_estimate> count_columnar_rows_batch(
 {
     const bool reuse_event = tree.reuses_events();
     std::unique_ptr<event_sink> reused_event = reuse_event ? tree.make_event() : nullptr;
-    const column_plan plan = plan_columns(schema, rows);
+    const column_plan plan = plan_columns(schema, tree, rows);
 
     columnar_count_estimate estimate;
     std::size_t row_count = 0;

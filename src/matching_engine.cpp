@@ -554,20 +554,42 @@ decimal_scale_map make_decimal_scales(const std::vector<attribute_def>& attribut
 // itself IS the builder.
 class pstree_event_sink : public event_sink {
 public:
+    // `slots`: attribute name -> the attribute's position in PSTDynamic's schema
+    // (PSTDynamic::attributeIndex()), built once by pstree_matching_engine and outliving every
+    // sink it makes. Values go into a pstree::IndexedEvent, so neither this sink nor
+    // PSTDynamic copies or hashes an attribute name per value - both used to, once each.
+    explicit pstree_event_sink(const small_attr_map<std::size_t>& slots) : m_slots(slots) {}
+
     void with_boolean(std::string_view name, bool value) override {
-        m_event.push_back({std::string(name), pstree::Value(value)});
+        push(name, pstree::Value(value));
     }
     void with_integer(std::string_view name, int64_t value) override {
-        m_event.push_back({std::string(name), pstree::Value(static_cast<std::int64_t>(value))});
+        push(name, pstree::Value(static_cast<std::int64_t>(value)));
     }
     void with_float(std::string_view name, double value) override {
-        m_event.push_back({std::string(name), pstree::Value(value)});
+        push(name, pstree::Value(value));
     }
     void with_string(std::string_view name, std::string_view value) override {
-        m_event.push_back({std::string(name), pstree::Value(std::string(value))});
+        push(name, pstree::Value(std::string(value)));
     }
     void with_decimal(std::string_view name, const pstree::Int256& value) override {
-        m_event.push_back({std::string(name), pstree::Value(value)});
+        push(name, pstree::Value(value));
+    }
+    // By slot (pstree_matching_engine::attribute_slot()): no name lookup at all.
+    void with_boolean_at(std::size_t slot, std::string_view, bool value) override {
+        m_event.push_back({slot, pstree::Value(value)});
+    }
+    void with_integer_at(std::size_t slot, std::string_view, int64_t value) override {
+        m_event.push_back({slot, pstree::Value(static_cast<std::int64_t>(value))});
+    }
+    void with_float_at(std::size_t slot, std::string_view, double value) override {
+        m_event.push_back({slot, pstree::Value(value)});
+    }
+    void with_string_at(std::size_t slot, std::string_view, std::string_view value) override {
+        m_event.push_back({slot, pstree::Value(std::string(value))});
+    }
+    void with_decimal_at(std::size_t slot, std::string_view, const pstree::Int256& value) override {
+        m_event.push_back({slot, pstree::Value(value)});
     }
     void with_string_list(std::string_view name, const std::vector<std::string>&) override {
         throw matching_engine_error(
@@ -578,17 +600,37 @@ public:
             "pstree does not support list-valued attributes: '" + std::string(name) + "'");
     }
     // Deliberately a no-op, not a value push: PSTDynamic's own model treats "this attribute
-    // isn't in the event" (pstree::findAttr() returning nullptr) as the one and only
-    // representation of undefined/absent - there's no separate "present but undefined" value
-    // to encode, so simply never adding the pair here already IS correct.
+    // isn't in the event" as the one and only representation of undefined/absent - there's no
+    // separate "present but undefined" value to encode, so simply never adding the pair here
+    // already IS correct.
     void with_undefined(std::string_view) override {}
 
-    pstree::Event& native() { return m_event; }
+    pstree::IndexedEvent& native() { return m_event; }
     void reset() { m_event.clear(); }
 
 private:
-    pstree::Event m_event;
+    // A name outside PSTDynamic's schema is dropped here; PSTDynamic ignored such a pair
+    // anyway (no subscription can reference one - insertSubscription rejects that).
+    void push(std::string_view name, pstree::Value value) {
+        if (const std::size_t* slot = m_slots.find(name)) {
+            m_event.push_back({*slot, std::move(value)});
+        }
+    }
+
+    const small_attr_map<std::size_t>& m_slots;
+    pstree::IndexedEvent m_event;
 };
+
+// Attribute name -> PSTDynamic schema position, for every attribute build_pstree_schema() put
+// in the schema (list-valued ones it leaves out have no position, so a sink drops them).
+small_attr_map<std::size_t> make_pstree_slots(const pstree::PSTDynamic& pstd,
+                                              const std::vector<attribute_def>& attributes) {
+    small_attr_map<std::size_t> slots;
+    for (const auto& attr : attributes) {
+        if (auto index = pstd.attributeIndex(attr.name)) slots.set(attr.name, *index);
+    }
+    return slots;
+}
 
 class pstree_matching_engine : public matching_engine {
 public:
@@ -596,6 +638,7 @@ public:
         : m_attributes(attributes),
           m_parsing_tree(build_betree_for_pstree_parsing(attributes, m_unused_indices)),
           m_pstd(build_pstree_schema(attributes)),
+          m_slots(make_pstree_slots(m_pstd, attributes)),
           m_decimalScales(make_decimal_scales(attributes)) {}
 
     // Frees every `betree_sub*` insert() ever parsed against m_parsing_tree - see insert()'s
@@ -728,13 +771,13 @@ public:
     }
 
     std::unique_ptr<event_sink> make_event() const override {
-        return std::make_unique<pstree_event_sink>();
+        return std::make_unique<pstree_event_sink>(m_slots);
     }
 
     std::vector<uint64_t> search(event_sink& event) const override {
         auto& sink = static_cast<pstree_event_sink&>(event);
         try {
-            auto clauseMatches = m_pstd.matchEvent(sink.native());
+            auto clauseMatches = m_pstd.matchIndexedEvent(sink.native());
             // Fast path: if no subscription has EVER taken the synthetic-clause-id path (see
             // m_hasSyntheticClauses' own comment), every id in clauseMatches is guaranteed to be
             // a direct caller-supplied subscription id - the loop below would take the
@@ -804,13 +847,18 @@ public:
         }
     }
 
-    // pstree_event_sink is a plain, freshly-constructed std::vector<EventPair> builder with no
+    // pstree_event_sink is a plain, freshly-constructed pstree::IndexedEvent builder with no
     // native-engine allocation behind it worth pooling across rows (unlike a-tree/be-tree's own
     // native event objects) - reset() already just clears the vector in place, so there is
     // nothing this flag would unlock that reset() doesn't already give a caller regardless.
     bool reuses_events() const override { return true; }
 
     bool supports_count() const override { return true; }
+
+    std::optional<std::size_t> attribute_slot(std::string_view name) const override {
+        if (const std::size_t* slot = m_slots.find(name)) return *slot;
+        return std::nullopt;
+    }
 
     // Count-only sibling of search() above - same two shapes (direct-id fast path / OR-clause
     // translation+dedup slow path), but never builds a std::vector<uint64_t> on either one. This
@@ -825,7 +873,7 @@ public:
                 // Fast path, mirrors search()'s own: no OR'd subscription has ever been
                 // inserted, so every id PSTDynamic would emit is already a real, undeduped
                 // subscription id - matchEventCount() alone is already the final count.
-                std::size_t count = m_pstd.matchEventCount(sink.native());
+                std::size_t count = m_pstd.matchIndexedEventCount(sink.native());
                 sink.reset();
                 return count;
             }
@@ -840,7 +888,7 @@ public:
             static thread_local std::unordered_set<uint64_t> seen_count;
             seen_count.clear();
             std::size_t count = 0;
-            m_pstd.matchEventEach(sink.native(), [&](std::uint64_t clauseId) {
+            m_pstd.matchIndexedEventEach(sink.native(), [&](std::uint64_t clauseId) {
                 if ((clauseId & kSyntheticIdBit) == 0) {
                     ++count;
                     return;
@@ -915,6 +963,9 @@ private:
     // --workers 0), since the parsing tree no longer accumulates as much state between resets.
     static constexpr std::size_t kParsedSubRebuildThreshold = 128;
     pstree::PSTDynamic m_pstd;
+    // Attribute name -> position in m_pstd's schema, for pstree_event_sink (see its comment).
+    // Declared after m_pstd, which it is built from.
+    small_attr_map<std::size_t> m_slots;
     // Built once from the constructor's own `attributes` (make_decimal_scales) - insert()'s own
     // ast_to_pstree_dnf() call needs this to promote a be-tree-parsed literal into the target
     // attribute's canonical-scale pstree::Int256, see pstree_dialect.hpp's own doc comment.

@@ -380,9 +380,20 @@ namespace {
 // Runs every row of `payload` through populate_event() and, on a second pass over the same
 // bytes, through populate_event_planned() with a plan built once for the batch; returns both
 // call logs per row.
+// Every by-slot call a planned row made must carry the engine's own slot for that name.
+void expect_slots_match_engine(const sidecar_test::recording_event_sink& sink,
+                               const sidecar::matching_engine& engine) {
+    for (const auto& [name, slot] : sink.slots) {
+        auto expected = engine.attribute_slot(name);
+        ASSERT_TRUE(expected.has_value()) << name;
+        EXPECT_EQ(slot, *expected) << name;
+    }
+}
+
 template <typename Protocol>
 std::pair<std::vector<std::vector<std::string>>, std::vector<std::vector<std::string>>>
-populate_both_ways(const zerialize::dyn::Value& payload, const sidecar::attribute_schema& schema) {
+populate_both_ways(const zerialize::dyn::Value& payload, const sidecar::attribute_schema& schema,
+                   const sidecar::matching_engine& engine, std::size_t& slotted_calls) {
     auto buf = zerialize::serialize<Protocol>(payload);
     typename Protocol::Deserializer reader(std::span<const uint8_t>(buf.data(), buf.size()));
     auto log = make_log();
@@ -395,11 +406,13 @@ populate_both_ways(const zerialize::dyn::Value& payload, const sidecar::attribut
         by_name.push_back(sink.calls);
     }
     auto rows_b = zerialize::columnar_rows(reader);
-    const auto plan = sidecar::plan_columns(schema, rows_b);
+    const auto plan = sidecar::plan_columns(schema, engine, rows_b);
     for (auto&& row : rows_b) {
         sidecar_test::recording_event_sink sink;
         EXPECT_TRUE(sidecar::populate_event_planned(sink, plan, row, log));
         planned.push_back(sink.calls);
+        expect_slots_match_engine(sink, engine);
+        slotted_calls += sink.slots.size();
     }
     return {by_name, planned};
 }
@@ -418,6 +431,10 @@ TEST(event_bridge_columnar, planned_population_matches_populate_event) {
         {"tags",   sidecar::attribute_type::string_list},
     };
     sidecar::attribute_schema schema(defs);
+    // pstree numbers its attributes (except list-valued `tags`, which it leaves out), so the
+    // planned rows go through the sink's by-slot calls for every other column.
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, defs);
+    std::size_t slotted_calls = 0;
     const double nan = std::numeric_limits<double>::quiet_NaN();
 
     using zerialize::dyn::array;
@@ -432,7 +449,8 @@ TEST(event_bridge_columnar, planned_population_matches_populate_event) {
                           std::string("not-a-list")})},
     });
 
-    auto [msgpack_by_name, msgpack_planned] = populate_both_ways<zerialize::MsgPack>(payload, schema);
+    auto [msgpack_by_name, msgpack_planned] =
+        populate_both_ways<zerialize::MsgPack>(payload, schema, *engine, slotted_calls);
     ASSERT_EQ(msgpack_by_name.size(), 3u);
     EXPECT_EQ(msgpack_planned, msgpack_by_name);
     // Not vacuous: row 0 as populate_event() has always pushed it.
@@ -444,9 +462,11 @@ TEST(event_bridge_columnar, planned_population_matches_populate_event) {
         "undefined price=", "undefined symbol=", "undefined qty=", "bool flag=false",
         "undefined price=", "string_list tags="}));
 
-    auto [cbor_by_name, cbor_planned] = populate_both_ways<zerialize::CBOR>(payload, schema);
+    auto [cbor_by_name, cbor_planned] =
+        populate_both_ways<zerialize::CBOR>(payload, schema, *engine, slotted_calls);
     ASSERT_EQ(cbor_by_name.size(), 3u);
     EXPECT_EQ(cbor_planned, cbor_by_name);
+    EXPECT_GT(slotted_calls, 0u);
 }
 
 // --- count_match_columnar_batch (the count-only sibling, pstree-only) ---

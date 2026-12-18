@@ -63,7 +63,9 @@ struct attribute_schema {
 // Converts one field's value per its schema type and hands it to `builder` - the per-field half
 // of populate_event() below, shared with populate_event_planned() so row mode and the columnar
 // fast path convert values identically. `decimal_scale` is the attribute's decimalScaleFor() and
-// matters only for attribute_type::decimal.
+// matters only for attribute_type::decimal. `slot` is the engine's attribute_slot(key_sv) when
+// the caller resolved it (the column plan); scalar values then go through the sink's
+// with_*_at() calls instead of the by-name ones.
 template <typename Value>
 void populate_value(
     event_sink& builder,
@@ -71,13 +73,29 @@ void populate_value(
     std::optional<std::int32_t> decimal_scale,
     std::string_view key_sv,
     const Value& value,
-    const std::shared_ptr<spdlog::logger>& log)
+    const std::shared_ptr<spdlog::logger>& log,
+    std::optional<std::size_t> slot = std::nullopt)
 {
+    auto put_bool = [&](bool v) {
+        if (slot) builder.with_boolean_at(*slot, key_sv, v); else builder.with_boolean(key_sv, v);
+    };
+    auto put_int = [&](int64_t v) {
+        if (slot) builder.with_integer_at(*slot, key_sv, v); else builder.with_integer(key_sv, v);
+    };
+    auto put_float = [&](double v) {
+        if (slot) builder.with_float_at(*slot, key_sv, v); else builder.with_float(key_sv, v);
+    };
+    auto put_string = [&](std::string_view v) {
+        if (slot) builder.with_string_at(*slot, key_sv, v); else builder.with_string(key_sv, v);
+    };
+    auto put_decimal = [&](const pstree::Int256& v) {
+        if (slot) builder.with_decimal_at(*slot, key_sv, v); else builder.with_decimal(key_sv, v);
+    };
     try {
         switch (type) {
             case attribute_type::boolean:
                 if (value.isBool()) {
-                    builder.with_boolean(key_sv, value.asBool());
+                    put_bool(value.asBool());
                 } else {
                     builder.with_undefined(key_sv);
                 }
@@ -85,7 +103,7 @@ void populate_value(
 
             case attribute_type::integer:
                 if (value.isInt() || value.isUInt()) {
-                    builder.with_integer(key_sv, value.asInt64());
+                    put_int(value.asInt64());
                 } else {
                     builder.with_undefined(key_sv);
                 }
@@ -100,10 +118,10 @@ void populate_value(
                     if (std::isnan(d)) {
                         builder.with_undefined(key_sv);
                     } else {
-                        builder.with_float(key_sv, d);
+                        put_float(d);
                     }
                 } else if (value.isInt() || value.isUInt()) {
-                    builder.with_float(key_sv, static_cast<double>(value.asInt64()));
+                    put_float(static_cast<double>(value.asInt64()));
                 } else {
                     builder.with_undefined(key_sv);
                 }
@@ -111,7 +129,7 @@ void populate_value(
 
             case attribute_type::string:
                 if (value.isString()) {
-                    builder.with_string(key_sv, value.asStringView());
+                    put_string(value.asStringView());
                 } else {
                     builder.with_undefined(key_sv);
                 }
@@ -129,7 +147,7 @@ void populate_value(
                 // it here too.
                 if constexpr (requires (std::int32_t s) { value.isDecimal(); value.asDecimal(s); }) {
                     if (decimal_scale && value.isDecimal()) {
-                        builder.with_decimal(key_sv, value.asDecimal(*decimal_scale));
+                        put_decimal(value.asDecimal(*decimal_scale));
                     } else {
                         builder.with_undefined(key_sv);
                     }
@@ -216,6 +234,8 @@ bool populate_event(
 struct planned_column {
     attribute_type type;
     std::optional<std::int32_t> decimal_scale;
+    // matching_engine::attribute_slot() for this column's name, if the engine numbers it.
+    std::optional<std::size_t> slot;
     // The column whose value this one carries. Normally itself; for a repeated column name, the
     // first column with that name - what reader[name] (and so populate_event()) returns.
     std::size_t source;
@@ -223,7 +243,8 @@ struct planned_column {
 using column_plan = std::vector<std::optional<planned_column>>;
 
 template <typename Rows>
-column_plan plan_columns(const attribute_schema& schema, const Rows& rows) {
+column_plan plan_columns(const attribute_schema& schema, const matching_engine& tree,
+                         const Rows& rows) {
     auto keys = rows.mapKeys();
     column_plan plan(keys.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -235,7 +256,7 @@ column_plan plan_columns(const attribute_schema& schema, const Rows& rows) {
         }
         auto scale = *type == attribute_type::decimal ? schema.decimalScaleFor(keys[i])
                                                       : std::nullopt;
-        plan[i] = planned_column{*type, scale, source};
+        plan[i] = planned_column{*type, scale, tree.attribute_slot(keys[i]), source};
     }
     return plan;
 }
@@ -266,13 +287,13 @@ bool populate_event_planned(
         if (column) {
             if (column->source == i) {
                 populate_value(builder, column->type, column->decimal_scale, entry.key,
-                               entry.value, log);
+                               entry.value, log, column->slot);
             } else {
                 // A repeated column name: carry the first such column's value, as
                 // reader[name] does. Rare enough to look up by name.
                 auto value = row[entry.key];
                 populate_value(builder, column->type, column->decimal_scale, entry.key, value,
-                               log);
+                               log, column->slot);
             }
         }
         ++i;

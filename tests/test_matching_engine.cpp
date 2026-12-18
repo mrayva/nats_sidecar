@@ -288,6 +288,37 @@ std::vector<uint64_t> pstree_match(sidecar::matching_engine& engine, double pric
 }
 } // namespace
 
+// pstree_event_sink hands PSTDynamic its attributes by schema position (an IndexedEvent):
+// a null-only subscription (matched through PSTDynamic's side-list, not a tree) must still see
+// which attributes are present, names outside pstree's schema - an unknown one, or the
+// list-valued `tags` pstree leaves out - must be ignored rather than misplaced, and the count
+// path must agree with search().
+TEST(matching_engine, pstree_null_only_and_off_schema_attributes) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    engine->insert(1, "symbol is null");
+    engine->insert(2, "trade_price > 10.0 and symbol is null");
+    engine->insert(3, "trade_volume = 5");
+
+    auto search = [&](bool with_symbol) {
+        auto sink = engine->make_event();
+        sink->with_float("trade_price", 100.0);
+        sink->with_integer("trade_volume", 5);
+        sink->with_integer("not_in_schema", 7);
+        if (with_symbol) sink->with_string("symbol", "AAPL");
+        sink->with_boolean("active", true);
+        auto ids = engine->search(*sink);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    EXPECT_EQ(search(false), (std::vector<uint64_t>{1, 2, 3}));
+    EXPECT_EQ(search(true), (std::vector<uint64_t>{3}));
+
+    auto sink = engine->make_event();
+    sink->with_float("trade_price", 100.0);
+    sink->with_integer("trade_volume", 5);
+    EXPECT_EQ(engine->search_count(*sink), 3u);
+}
+
 // The synthetic-clause translate/dedup fast-path flag must come back OFF once the last OR'd
 // subscription is removed (it used to latch on forever), without ever changing results: an OR'd
 // sub still matches/dedups while it exists, a plain sub matches throughout, and the OR'd sub

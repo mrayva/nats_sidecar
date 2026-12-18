@@ -572,6 +572,7 @@ TEST(event_bridge_arrow, planned_population_matches_populate_event) {
         {"symbol", sidecar::attribute_type::string},
     };
     sidecar::attribute_schema schema(defs);
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, defs);
     auto stream = build_arrow_ipc_stream(
         {"note", "price", "amount", "symbol", "qty", "price"},
         {string_array({std::string("n0"), std::string("n1"), std::nullopt}),
@@ -590,12 +591,18 @@ TEST(event_bridge_arrow, planned_population_matches_populate_event) {
         by_name.push_back(sink.calls);
     }
     sidecar::ArrowColumnarRows rows_b(as_span(stream));
-    const auto plan = sidecar::plan_columns(schema, rows_b);
+    const auto plan = sidecar::plan_columns(schema, *engine, rows_b);
+    std::size_t slotted_calls = 0;
     for (auto&& row : rows_b) {
         sidecar_test::recording_event_sink sink;
         EXPECT_TRUE(sidecar::populate_event_planned(sink, plan, row, log));
         planned.push_back(sink.calls);
+        for (const auto& [name, slot] : sink.slots) {
+            EXPECT_EQ(std::optional<std::size_t>(slot), engine->attribute_slot(name)) << name;
+        }
+        slotted_calls += sink.slots.size();
     }
+    EXPECT_GT(slotted_calls, 0u);
 
     ASSERT_EQ(by_name.size(), 3u);
     EXPECT_EQ(planned, by_name);

@@ -2,7 +2,7 @@
 
 // An event_sink that records every call as a string, so a test can check that two ways of
 // populating an event (populate_event() and populate_event_planned()) push exactly the same
-// values, names and order.
+// values, names and order, and which engine slots the by-slot calls carried.
 
 #include "matching_engine.hpp"
 
@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sidecar_test {
@@ -49,6 +50,30 @@ public:
         add("decimal", name, limbs);
     }
     void with_undefined(std::string_view name) override { add("undefined", name, ""); }
+
+    // By-slot calls log exactly what the by-name call would (so the two paths compare equal)
+    // and also record which slot each name came with, in `slots`.
+    std::vector<std::pair<std::string, std::size_t>> slots;
+    void with_boolean_at(std::size_t slot, std::string_view name, bool value) override {
+        slots.emplace_back(name, slot);
+        with_boolean(name, value);
+    }
+    void with_integer_at(std::size_t slot, std::string_view name, int64_t value) override {
+        slots.emplace_back(name, slot);
+        with_integer(name, value);
+    }
+    void with_float_at(std::size_t slot, std::string_view name, double value) override {
+        slots.emplace_back(name, slot);
+        with_float(name, value);
+    }
+    void with_string_at(std::size_t slot, std::string_view name, std::string_view value) override {
+        slots.emplace_back(name, slot);
+        with_string(name, value);
+    }
+    void with_decimal_at(std::size_t slot, std::string_view name, const pstree::Int256& value) override {
+        slots.emplace_back(name, slot);
+        with_decimal(name, value);
+    }
 
 private:
     void add(std::string_view kind, std::string_view name, const std::string& value) {
