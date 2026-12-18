@@ -252,32 +252,32 @@ std::optional<columnar_count_estimate> count_match_columnar_batch(
         switch (format) {
             case binary_format::msgpack: {
                 zerialize::MsgPack::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return count_columnar_rows_batch(tree, schema, rows, payload.size(), log);
             }
             case binary_format::cbor: {
                 zerialize::CBOR::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return count_columnar_rows_batch(tree, schema, rows, payload.size(), log);
             }
             case binary_format::flexbuffers: {
                 zerialize::Flex::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return count_columnar_rows_batch(tree, schema, rows, payload.size(), log);
             }
             case binary_format::zera: {
                 zerialize::Zera::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return count_columnar_rows_batch(tree, schema, rows, payload.size(), log);
             }
             case binary_format::ion: {
                 zerialize::Ion::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return count_columnar_rows_batch(tree, schema, rows, payload.size(), log);
             }
             case binary_format::beve: {
                 zerialize::Beve::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return count_columnar_rows_batch(tree, schema, rows, payload.size(), log);
             }
             case binary_format::bson:
@@ -344,32 +344,32 @@ std::optional<std::vector<row_match>> deserialize_and_match_columnar(
         switch (format) {
             case binary_format::msgpack: {
                 zerialize::MsgPack::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return match_columnar_batch<zerialize::MsgPack>(tree, schema, rows, log);
             }
             case binary_format::cbor: {
                 zerialize::CBOR::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return match_columnar_batch<zerialize::CBOR>(tree, schema, rows, log);
             }
             case binary_format::flexbuffers: {
                 zerialize::Flex::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return match_columnar_batch<zerialize::Flex>(tree, schema, rows, log);
             }
             case binary_format::zera: {
                 zerialize::Zera::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return match_columnar_batch<zerialize::Zera>(tree, schema, rows, log);
             }
             case binary_format::ion: {
                 zerialize::Ion::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return match_columnar_batch<zerialize::Ion>(tree, schema, rows, log);
             }
             case binary_format::beve: {
                 zerialize::Beve::Deserializer reader(bytes);
-                auto rows = zerialize::columnar_rows(reader);
+                auto rows = schema_columnar_rows(reader, schema);
                 return match_columnar_batch<zerialize::Beve>(tree, schema, rows, log);
             }
             case binary_format::bson:

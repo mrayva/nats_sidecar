@@ -146,7 +146,7 @@ set(ZERIALIZE_ENABLE_EIGEN OFF CACHE BOOL "The sidecar does not use zerialize's 
 FetchContent_Declare(
     zerialize
     GIT_REPOSITORY https://github.com/mrayva/zerialize.git
-    GIT_TAG        b99bc1e9dc0f8bbcf5a0d5881492c50a10ebd31a
+    GIT_TAG        d755f11ed35bfcde04f46cc8c8bd20c672c76e50
     SYSTEM
 )
 FetchContent_MakeAvailable(zerialize)

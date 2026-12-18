@@ -261,10 +261,21 @@ column_plan plan_columns(const attribute_schema& schema, const matching_engine& 
     return plan;
 }
 
+// A zerialize columnar batch's rows that read only the schema's columns on every row (see
+// zerialize::columnar_rows(src, wanted)). The others are still there, with the right values,
+// for whatever reads a whole row - serialize_row() republishing a matched one - and are read
+// only then. populate_event_planned() never touches them: it reads planned columns by index.
+template <typename Reader>
+auto schema_columnar_rows(const Reader& reader, const attribute_schema& schema) {
+    return zerialize::columnar_rows(
+        reader, [&schema](std::string_view key) { return schema.lookup(key).has_value(); });
+}
+
 // populate_event() for one row of a columnar batch, using a plan_columns() plan built from the
-// same batch: walks the row's cells in column order (mapEntries(), or ArrowColumnarRows::cells())
-// instead of looking every column up by name. Pushes exactly what populate_event() would, in the
-// same order.
+// same batch: reads the planned columns by position (zerialize's ColumnarRows::column(), so
+// columns outside the schema aren't touched at all) or walks the row's cells in column order
+// (ArrowColumnarRows::cells()) instead of looking every column up by name. Pushes exactly what
+// populate_event() would, in the same order.
 template <typename Row>
 bool populate_event_planned(
     event_sink& builder,
@@ -277,26 +288,34 @@ bool populate_event_planned(
         return false;
     }
 
-    auto entries = [&row]() -> decltype(auto) {
-        if constexpr (requires { row.cells(); }) return row.cells();      // ArrowColumnarRows
-        else return row.mapEntries();                                     // zerialize ColumnarRows
-    };
-    std::size_t i = 0;
-    for (auto&& entry : entries()) {
-        const auto& column = plan[i];
-        if (column) {
-            if (column->source == i) {
-                populate_value(builder, column->type, column->decimal_scale, entry.key,
-                               entry.value, log, column->slot);
-            } else {
-                // A repeated column name: carry the first such column's value, as
-                // reader[name] does. Rare enough to look up by name.
-                auto value = row[entry.key];
-                populate_value(builder, column->type, column->decimal_scale, entry.key, value,
-                               log, column->slot);
-            }
+    if constexpr (requires { row.column(std::size_t{}); }) {             // zerialize ColumnarRows
+        // A repeated column name carries its first column's value (`source`), as
+        // reader[name] does.
+        auto keys = row.mapKeys();
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            const auto& column = plan[i];
+            if (!column) continue;
+            populate_value(builder, column->type, column->decimal_scale, keys[i],
+                           row.column(column->source), log, column->slot);
         }
-        ++i;
+    } else {
+        std::size_t i = 0;
+        for (auto&& entry : row.cells()) {                                // ArrowColumnarRows
+            const auto& column = plan[i];
+            if (column) {
+                if (column->source == i) {
+                    populate_value(builder, column->type, column->decimal_scale, entry.key,
+                                   entry.value, log, column->slot);
+                } else {
+                    // A repeated column name: carry the first such column's value, as
+                    // reader[name] does. Rare enough to look up by name.
+                    auto value = row[entry.key];
+                    populate_value(builder, column->type, column->decimal_scale, entry.key,
+                                   value, log, column->slot);
+                }
+            }
+            ++i;
+        }
     }
     return true;
 }

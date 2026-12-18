@@ -399,13 +399,20 @@ populate_both_ways(const zerialize::dyn::Value& payload, const sidecar::attribut
     auto log = make_log();
 
     std::vector<std::vector<std::string>> by_name, planned;
+    // Rows 0 and 2 are also republished whole, as a matched row is: from the schema-only rows
+    // that means reading the columns outside the schema (`note`) on demand, across the
+    // unread row 1, and must give the same bytes as from rows that read every column.
+    std::vector<std::vector<char>> whole_a, whole_b;
+    std::size_t i = 0;
     auto rows_a = zerialize::columnar_rows(reader);
     for (auto&& row : rows_a) {
         sidecar_test::recording_event_sink sink;
         EXPECT_TRUE(sidecar::populate_event(sink, schema, row, log));
         by_name.push_back(sink.calls);
+        if (i++ != 1) whole_a.push_back(sidecar::serialize_row<Protocol>(row));
     }
-    auto rows_b = zerialize::columnar_rows(reader);
+    i = 0;
+    auto rows_b = sidecar::schema_columnar_rows(reader, schema);
     const auto plan = sidecar::plan_columns(schema, engine, rows_b);
     for (auto&& row : rows_b) {
         sidecar_test::recording_event_sink sink;
@@ -413,7 +420,10 @@ populate_both_ways(const zerialize::dyn::Value& payload, const sidecar::attribut
         planned.push_back(sink.calls);
         expect_slots_match_engine(sink, engine);
         slotted_calls += sink.slots.size();
+        if (i++ != 1) whole_b.push_back(sidecar::serialize_row<Protocol>(row));
     }
+    EXPECT_EQ(whole_a.size(), 2u);
+    EXPECT_EQ(whole_b, whole_a);
     return {by_name, planned};
 }
 
