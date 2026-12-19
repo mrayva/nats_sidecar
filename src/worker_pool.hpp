@@ -67,10 +67,13 @@ public:
         // `perf` profile found its clock_gettime + 1-in-8-row sampling design both wildly
         // inaccurate (its timing-sample estimate was ~100-140x off from ground truth) and
         // non-trivially expensive on its own (~7.6% CPU just for the clock_gettime calls). This
-        // pair replaces it with an RDTSC-based cycle count, accumulated for *every* row (no
-        // sampling) via match_timing.hpp's thread_local counters, drained once per
+        // pair replaces it with an RDTSC-based cycle count over one row in
+        // kMatchTimingSampleInterval (match_timing.hpp says why not every row), accumulated via
+        // match_timing.hpp's thread_local counters and drained once per
         // deserialize_and_match/deserialize_and_match_columnar() call - see worker_loop().
-        // Converted to microseconds only at stats-report time via cycles_per_microsecond().
+        // match_time_count counts the timed rows, so cycles_total / count is still the mean
+        // search() time. Converted to microseconds only at stats-report time via
+        // cycles_per_microsecond().
         uint64_t match_time_cycles_total = 0;
         uint64_t match_time_count = 0;
     };

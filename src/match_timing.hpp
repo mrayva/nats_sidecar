@@ -5,8 +5,14 @@
 // for why). The old design sampled 1-in-8 rows via clock_gettime and was
 // both inaccurate (~100-140x off from a real perf profile) and expensive on
 // its own (~7.6% CPU). This one uses a raw cycle-counter register (RDTSC)
-// instead, which is cheap enough (a handful of cycles per call, no vDSO
-// call/syscall) to time every row unconditionally rather than sample.
+// instead - no vDSO call/syscall.
+//
+// It times one row in kMatchTimingSampleInterval (take_match_timing_sample()),
+// not every row: RDTSC is not "a handful of cycles" everywhere - 6.5ns per
+// read on a Ryzen 9 7900X - and once search() itself got down to ~70ns a row,
+// the two reads around every call were ~10% of a worker's time. The average
+// stays an average of search() time (cycles over timed rows); only how many
+// rows contribute to it changes.
 //
 // Accumulation is via thread_local counters rather than threading an output
 // parameter through match_message()/deserialize_and_match*() (the old
@@ -71,12 +77,28 @@ inline double cycles_per_microsecond() {
     return value;
 }
 
+inline constexpr std::uint32_t kMatchTimingSampleInterval = 16;
+
 namespace detail {
 inline thread_local std::uint64_t t_match_cycles_total = 0;
 inline thread_local std::uint64_t t_match_count = 0;
+inline thread_local std::uint32_t t_match_sample_countdown = 0;
 } // namespace detail
 
-// Called around each matching_engine::search() call in event_bridge.hpp.
+// Whether to time this search() call: this thread's first call, then every
+// kMatchTimingSampleInterval-th. A plain countdown - columnar batches are 500
+// rows, not a multiple of 16, so the timed rows' positions within a batch drift
+// from batch to batch rather than always landing on the same rows.
+inline bool take_match_timing_sample() {
+    if (detail::t_match_sample_countdown == 0) {
+        detail::t_match_sample_countdown = kMatchTimingSampleInterval - 1;
+        return true;
+    }
+    --detail::t_match_sample_countdown;
+    return false;
+}
+
+// Called around each timed matching_engine::search() call in event_bridge.hpp.
 inline void record_match_cycles(std::uint64_t cycles) {
     detail::t_match_cycles_total += cycles;
     ++detail::t_match_count;

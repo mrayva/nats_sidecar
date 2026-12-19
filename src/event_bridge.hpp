@@ -321,19 +321,21 @@ bool populate_event_planned(
 }
 
 // The search() half of match_message(): runs an already-populated event against `tree`,
-// recording match timing. Shared with the columnar fast path (match_columnar_batch()).
+// recording match timing for a sample of calls. Shared with the columnar fast path (match_columnar_batch()).
 inline std::optional<std::vector<uint64_t>> search_populated(
     const matching_engine& tree,
     event_sink& event,
     const std::shared_ptr<spdlog::logger>& log)
 {
-    const std::uint64_t cycles_start = read_cycles();
+    // One call in kMatchTimingSampleInterval is timed - see match_timing.hpp.
+    const bool timed = take_match_timing_sample();
+    const std::uint64_t cycles_start = timed ? read_cycles() : 0;
     try {
         auto result = tree.search(event);
-        record_match_cycles(read_cycles() - cycles_start);
+        if (timed) record_match_cycles(read_cycles() - cycles_start);
         return result;
     } catch (const std::exception& e) {
-        record_match_cycles(read_cycles() - cycles_start);
+        if (timed) record_match_cycles(read_cycles() - cycles_start);
         if (log) log->warn("event_bridge: matching engine search failed: {}", e.what());
         return std::nullopt;
     }

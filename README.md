@@ -233,9 +233,9 @@ this stat was removed: a real `perf` profile found its `clock_gettime` + 1-in-8-
 ~100-140x off from ground truth, with the sampling's own `clock_gettime` calls costing ~7.6% of
 real CPU even at that reduced rate - both inaccurate and expensive, so it was cut rather than kept
 disabled (`perf` was the trusted way to measure matching cost in the meantime). It's back
-(`src/match_timing.hpp`), rebuilt on an RDTSC cycle-counter read instead of `clock_gettime`, cheap
-enough to time *every* row rather than sample: a thread_local pair of counters accumulates cycles
-around each `tree.search()` call and worker_pool.cpp drains them once per
+(`src/match_timing.hpp`), rebuilt on an RDTSC cycle-counter read instead of `clock_gettime`, timing
+one `tree.search()` call in 16 per worker thread: a thread_local pair of counters accumulates cycles
+around each timed call and worker_pool.cpp drains them once per
 `deserialize_and_match*()` call (no per-call output parameter threaded through those functions -
 `worker_loop()` runs each worker on one fixed thread, so accumulate-then-drain-on-that-same-thread
 is safe). Cycles are converted to microseconds only at report time, via a cycles-per-microsecond
@@ -253,10 +253,12 @@ fixed wall-clock duration with nothing else running, so wall-clock-time-elapsed 
 is an independent, sampling-free average with no `perf`/dwarf skid to second-guess. Across 4 runs,
 the RDTSC-based `avg_match_us` matched that ground truth to within 0.6-0.7% (ratio 0.993-0.994) -
 see its own `ground truth: wall_clock_avg_us=... rdtsc_avg_us=... ratio=...` output line.
-**Overhead** was checked the same way the old stat's ~7.6% cost was found: a `perf` profile at a
-high-match-rate config never showed `match_message()`'s own self-time (which is where the two
-`read_cycles()` calls live) high enough to appear even in the top 25 hottest symbols - consistent
-with RDTSC's few-cycles-per-call cost and nowhere near the old design's overhead.
+**Overhead** was checked the same way the old stat's ~7.6% cost was found. Timing every row was
+invisible in `perf` while `search()` cost ~0.5us, but once matching got down to ~70ns a row, the two
+RDTSC reads around every call (6.5ns each on a Ryzen 9 7900X) showed up as ~10% of a worker's time
+- so only one call in 16 is timed now. The stat is still cycles over timed calls, i.e. the mean
+`search()` time; sampled and every-row figures were compared on `sidecar_pipeline_bench` before
+switching (see the commit that introduced the sampling).
 
 ## Configuration
 

@@ -1,6 +1,9 @@
 #include "match_timing.hpp"
+#include "event_bridge.hpp"
+#include "matching_engine.hpp"
 #include <gtest/gtest.h>
 #include <thread>
+#include <vector>
 
 // Sanity checks on the low-level RDTSC/calibration primitives themselves -
 // not the full worker_pool pipeline (that's covered end-to-end by the
@@ -56,4 +59,40 @@ TEST(match_timing, drain_match_timing_reads_and_resets) {
     auto [cycles2, count2] = sidecar::drain_match_timing();
     EXPECT_EQ(cycles2, 0u);
     EXPECT_EQ(count2, 0u);
+}
+
+// One call in kMatchTimingSampleInterval is timed: the thread's first, then every 16th. Run on a
+// fresh thread so the countdown starts from its initial state.
+TEST(match_timing, take_match_timing_sample_times_one_call_in_the_interval) {
+    std::vector<std::size_t> timed;
+    std::thread([&] {
+        for (std::size_t i = 0; i < 10 * sidecar::kMatchTimingSampleInterval; ++i) {
+            if (sidecar::take_match_timing_sample()) timed.push_back(i);
+        }
+    }).join();
+    ASSERT_EQ(timed.size(), 10u);
+    for (std::size_t k = 0; k < timed.size(); ++k) {
+        EXPECT_EQ(timed[k], k * sidecar::kMatchTimingSampleInterval);
+    }
+}
+
+// search_populated() returns every call's matches but records timing only for the sampled calls.
+TEST(match_timing, search_populated_records_only_sampled_calls) {
+    std::thread([] {
+        auto engine = sidecar::build_matching_engine(
+            sidecar::engine_type::pstree, {{"price", sidecar::attribute_type::float_val}});
+        engine->insert(7, "price > 1.0");
+        auto sink = engine->make_event();
+        sidecar::drain_match_timing();
+        const std::size_t calls = 2 * sidecar::kMatchTimingSampleInterval + 3;
+        for (std::size_t i = 0; i < calls; ++i) {
+            sink->with_float("price", 2.0);
+            auto ids = sidecar::search_populated(*engine, *sink, nullptr);
+            ASSERT_TRUE(ids.has_value());
+            EXPECT_EQ(*ids, (std::vector<uint64_t>{7})) << "call " << i;
+        }
+        auto [cycles, count] = sidecar::drain_match_timing();
+        EXPECT_EQ(count, 3u); // calls 0, 16 and 32
+        EXPECT_GT(cycles, 0u);
+    }).join();
 }

@@ -67,7 +67,10 @@
 //
 // Usage: sidecar_pipeline_bench [K] [s] [total_rows] [worker_threads] [engine: atree|betree|pstree]
 //                                [input_format: arrow|msgpack] [publish: fake|real]
-//                                [record_shape: narrow|wide]
+//                                [record_shape: narrow|wide] [subs: price|mixed]
+//
+// `subs=price` (default) subscribes K distinct "price > X" expressions - one dimension only.
+// `subs=mixed` spreads them over all four dimensions - see generate_mixed_subscriptions().
 
 #include "worker_pool.hpp"
 #include "subscription_manager.hpp"
@@ -86,6 +89,7 @@
 
 #include <spdlog/sinks/null_sink.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -192,6 +196,60 @@ std::vector<std::string> generate_subscriptions(std::size_t k, double s, unsigne
     for (std::size_t i = 0; i < k; ++i) {
         double x = kPriceMax * (1.0 - selectivity(rng));
         std::snprintf(buf, sizeof(buf), "price > %.8f", x);
+        exprs.emplace_back(buf);
+    }
+    return exprs;
+}
+
+// subs=mixed: K subscriptions spread over all four event dimensions, five shapes in rotation, each
+// still matching ~1/s of rows (its price predicate absorbs whatever the other predicates leave):
+//   0  price > X
+//   1  symbol = S and price > X                                 (string equality)
+//   2  exchange = E and trade_volume > 2500 and price > X       (string equality, numeric range)
+//   3  trade_volume >= 1000 and trade_volume < 3000 and price < Y   (two-sided range, price <)
+//   4  trade_volume = V and price > X                           (numeric equality)
+// Rows are uniform: P(symbol = S) = 1/8, P(exchange = E) = 1/4, P(trade_volume = V) = 1/5000,
+// P(1000 <= trade_volume < 3000) = 0.4, P(trade_volume > 2500) = 0.5. Where the other
+// predicates alone already match fewer than 1/s of rows (shape 4 below s = 5000), the price
+// predicate becomes always-true-ish (X = 0) and that subscription matches less than 1/s.
+// Thresholds are jittered like generate_subscriptions()'s, so K stays distinct.
+std::vector<std::string> generate_mixed_subscriptions(std::size_t k, double s, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<double> jitter(0.95, 1.05);
+    std::uniform_int_distribution<int> volume(1, 5000);
+    const auto exchanges = exchange_pool();
+    const auto symbols = symbol_pool();
+    // Fraction q of price's range to cover, so that q * other = 1/s.
+    auto price_fraction = [&](double other) { return std::min(1.0, jitter(rng) / (s * other)); };
+    std::vector<std::string> exprs;
+    exprs.reserve(k);
+    char buf[160];
+    for (std::size_t i = 0; i < k; ++i) {
+        switch (i % 5) {
+            case 0:
+                std::snprintf(buf, sizeof(buf), "price > %.8f", kPriceMax * (1.0 - price_fraction(1.0)));
+                break;
+            case 1:
+                std::snprintf(buf, sizeof(buf), "symbol = \"%s\" and price > %.8f",
+                              symbols[(i / 5) % symbols.size()].c_str(),
+                              kPriceMax * (1.0 - price_fraction(1.0 / 8)));
+                break;
+            case 2:
+                std::snprintf(buf, sizeof(buf),
+                              "exchange = \"%s\" and trade_volume > 2500 and price > %.8f",
+                              exchanges[(i / 5) % exchanges.size()].c_str(),
+                              kPriceMax * (1.0 - price_fraction(0.25 * 0.5)));
+                break;
+            case 3:
+                std::snprintf(buf, sizeof(buf),
+                              "trade_volume >= 1000 and trade_volume < 3000 and price < %.8f",
+                              kPriceMax * price_fraction(0.4));
+                break;
+            default:
+                std::snprintf(buf, sizeof(buf), "trade_volume = %d and price > %.8f", volume(rng),
+                              kPriceMax * (1.0 - price_fraction(1.0 / 5000)));
+                break;
+        }
         exprs.emplace_back(buf);
     }
     return exprs;
@@ -372,6 +430,7 @@ int main(int argc, char** argv) {
     std::string input_format = argc > 6 ? argv[6] : "arrow";
     std::string publish = argc > 7 ? argv[7] : "fake";
     std::string record_shape = argc > 8 ? argv[8] : "narrow";
+    std::string subs = argc > 9 ? argv[9] : "price";
 
     if (input_format != "arrow" && input_format != "msgpack") {
         std::fprintf(stderr, "unknown input_format '%s' (expected arrow|msgpack)\n",
@@ -385,6 +444,10 @@ int main(int argc, char** argv) {
     if (record_shape != "narrow" && record_shape != "wide") {
         std::fprintf(stderr, "unknown record_shape '%s' (expected narrow|wide)\n",
                      record_shape.c_str());
+        return 1;
+    }
+    if (subs != "price" && subs != "mixed") {
+        std::fprintf(stderr, "unknown subs '%s' (expected price|mixed)\n", subs.c_str());
         return 1;
     }
     bool use_arrow = (input_format == "arrow");
@@ -406,7 +469,8 @@ int main(int argc, char** argv) {
     sidecar::subscription_manager subscriptions(attrs, "bench.output", log, engine);
 
     constexpr unsigned kSubSeed = 42;
-    auto exprs = generate_subscriptions(k, s, kSubSeed);
+    auto exprs = subs == "mixed" ? generate_mixed_subscriptions(k, s, kSubSeed)
+                                 : generate_subscriptions(k, s, kSubSeed);
     std::size_t rejected = 0;
     for (std::size_t i = 0; i < exprs.size(); ++i) {
         try {
@@ -482,9 +546,11 @@ int main(int argc, char** argv) {
     pool.start();
 
     std::printf("K requested=%zu actual=%zu (rejected=%zu)  total_rows=%zu (%zu batches of %zu)  "
-                "worker_threads=%u  engine=%s  input_format=%s  publish=%s  record_shape=%s\n",
+                "worker_threads=%u  engine=%s  input_format=%s  publish=%s  record_shape=%s  "
+                "subs=%s\n",
                k, actual_k, rejected, total_rows, total_batches, kBatchSize, worker_threads,
-               engine_name(engine), input_format.c_str(), publish.c_str(), record_shape.c_str());
+               engine_name(engine), input_format.c_str(), publish.c_str(), record_shape.c_str(),
+               subs.c_str());
 
     auto t0 = std::chrono::steady_clock::now();
     std::size_t enqueued = 0;
