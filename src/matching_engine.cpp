@@ -937,6 +937,12 @@ public:
 
     bool supports_remove() const override { return true; }
 
+    // pstree samples one event in 64 per worker thread and, once enough have been seen (then
+    // at doubling intervals), re-chooses which predicate of each subscription its trees index -
+    // the one the fewest sampled events satisfy (PSTDynamic::reselectAccessPredicates()).
+    bool maintenance_due() const override { return m_pstd.reselectDue(); }
+    std::size_t maintain() override { return m_pstd.reselectAccessPredicates(); }
+
     // insert() deletes every clause it already inserted before rethrowing (see its catch blocks);
     // the failure paths before the clause loop (dialect translation, parsing, DNF extraction)
     // never touch m_pstd at all.

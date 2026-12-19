@@ -222,6 +222,14 @@ public:
     virtual void remove(uint64_t /*id*/) {
         throw matching_engine_error("remove() not supported by this engine");
     }
+
+    // Periodic self-tuning: maintenance_due() is a cheap check a worker makes under the shared
+    // lock; when it says so, subscription_manager::run_engine_maintenance() calls maintain()
+    // under the exclusive lock. pstree re-chooses each subscription's indexed predicate from
+    // sampled event values (see pstree_matching_engine); maintain() returns how many changed.
+    // Matching results never change. The defaults do nothing.
+    virtual bool maintenance_due() const { return false; }
+    virtual std::size_t maintain() { return 0; }
 };
 
 // Builds a fresh matching_engine for the given engine type and attribute

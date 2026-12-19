@@ -1,4 +1,5 @@
 #include "subscription_manager.hpp"
+#include <chrono>
 #include <fmt/compile.h>
 #include <fmt/format.h>
 
@@ -311,6 +312,18 @@ std::optional<uint64_t> subscription_manager::find_by_expression(const std::stri
 subscription_manager::tree_read_guard subscription_manager::acquire_tree() const {
     std::shared_lock lock(m_mutex);
     return tree_read_guard(std::move(lock), m_tree.get());
+}
+
+std::size_t subscription_manager::run_engine_maintenance() {
+    std::unique_lock lock(m_mutex);
+    if (!m_tree->maintenance_due()) return 0;
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t changed = m_tree->maintain();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    m_log->debug("Engine maintenance re-indexed {} of {} subscriptions in {} us", changed,
+                 m_active_count, us);
+    return changed;
 }
 
 std::optional<std::string> subscription_manager::output_subject(uint64_t id,

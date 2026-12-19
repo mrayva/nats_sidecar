@@ -390,6 +390,61 @@ TEST(matching_engine, pstree_reused_sink_matches_like_a_fresh_one) {
     EXPECT_EQ(sorted(engine->search(*reused)), (std::vector<uint64_t>{3}));
 }
 
+// pstree samples events and, once it has seen enough, re-chooses which predicate of each
+// subscription it indexes (maintenance_due()/maintain()). Matches never change; the two
+// two-predicate subscriptions move off `symbol` (half of all events) to their narrower range.
+TEST(matching_engine, pstree_maintenance_reindexes_without_changing_matches) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    engine->insert(1, "symbol = \"AAPL\" and trade_price > 99.0");
+    engine->insert(2, "symbol = \"MSFT\" and trade_volume < 3");
+    engine->insert(3, "trade_price > 50.0");
+    const std::size_t price = *engine->attribute_slot("trade_price");
+    const std::size_t volume = *engine->attribute_slot("trade_volume");
+    const std::size_t symbol = *engine->attribute_slot("symbol");
+    auto fill = [&](sidecar::event_sink& e, int i) {
+        e.with_float_at(price, "trade_price", (i % 1000) / 10.0);
+        e.with_integer_at(volume, "trade_volume", i % 100);
+        e.with_string_at(symbol, "symbol", i % 2 ? "AAPL" : "MSFT");
+    };
+    auto expected = [](int i) {
+        const double p = (i % 1000) / 10.0;
+        std::vector<uint64_t> ids;
+        if (i % 2 == 1 && p > 99.0) ids.push_back(1);
+        if (i % 2 == 0 && i % 100 < 3) ids.push_back(2);
+        if (p > 50.0) ids.push_back(3);
+        return ids;
+    };
+    auto sink = engine->make_event();
+    int mismatches = 0;
+    auto run = [&](int from, int to) {
+        for (int i = from; i < to; ++i) {
+            fill(*sink, i);
+            auto got = engine->search(*sink);
+            std::sort(got.begin(), got.end());
+            if (got != expected(i)) ++mismatches;
+        }
+    };
+    EXPECT_FALSE(engine->maintenance_due());
+    int i = 0;
+    for (; i < 200000 && !engine->maintenance_due(); i += 1000) run(i, i + 1000);
+    ASSERT_TRUE(engine->maintenance_due()) << "after " << i << " events";
+    EXPECT_EQ(engine->maintain(), 2u);
+    EXPECT_FALSE(engine->maintenance_due());
+    run(i, i + 20000);
+    EXPECT_EQ(engine->search_count(*sink), 0u); // empty sink after search() reset it
+    EXPECT_EQ(mismatches, 0);
+}
+
+// Engines without self-tuning never ask for it.
+TEST(matching_engine, maintenance_defaults_to_never_due) {
+    for (auto type : {sidecar::engine_type::atree, sidecar::engine_type::betree}) {
+        auto engine = sidecar::build_matching_engine(type, trade_attributes());
+        engine->insert(1, "trade_price > 1.0");
+        EXPECT_FALSE(engine->maintenance_due());
+        EXPECT_EQ(engine->maintain(), 0u);
+    }
+}
+
 // The synthetic-clause translate/dedup fast-path flag must come back OFF once the last OR'd
 // subscription is removed (it used to latch on forever), without ever changing results: an OR'd
 // sub still matches/dedups while it exists, a plain sub matches throughout, and the OR'd sub

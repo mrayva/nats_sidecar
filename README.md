@@ -613,6 +613,30 @@ Independent throughput comparison against a-tree/be-tree (the paper's own self-r
 are not otherwise verified here) is future work - see the project status notes for the current
 state of that investigation.
 
+**Which predicate pstree indexes is chosen from the data.** pstree indexes one predicate per
+subscription (the "access predicate"); every subscription in the bucket an event reaches costs a full
+check, so the right choice is the predicate the fewest events satisfy. pstree samples one event in 61
+per worker thread and estimates each predicate's match fraction from the last 1,024 sampled values of
+each attribute. New subscriptions use the estimate directly once 256 events have been sampled. For
+subscriptions that already exist, a worker that sees `maintenance_due()` re-chooses them
+(`subscription_manager::run_engine_maintenance()`, under the exclusive lock, after releasing its read
+guard): after 256 sampled events, then each time the count doubles, at least every 65,536 - and never
+while every subscription has a single predicate, since there is nothing to choose. A pass over 3,000
+subscriptions takes ~0.1 ms when nothing moves and ~2.4 ms when 600 do. Matches never change. Before
+this, a static operator ranking always preferred equality and couldn't rank ranges against each other:
+`symbol = S and price > X` was indexed on `symbol` (1/8 of events) instead of a price range matching
+0.8%. On `sidecar_pipeline_bench` with `subs=mixed` (3,000 subscriptions over four attributes),
+medians of 8 interleaved runs:
+
+| Workload | Before | After |
+|---|---|---|
+| arrow, 3 workers | 1.66M rows/s (1.68 us/match) | 9.76M (0.16 us) |
+| msgpack, 1 worker | 0.56M (1.66 us) | 3.14M (0.19 us) |
+| arrow, 3 workers, s=100 | 1.30M (2.11 us) | 1.83M (1.33 us) |
+
+Single-dimension (`subs=price`) workloads, which have nothing to re-choose, measured +0.6% to +7.3%
+in the same runs: parity, the sampling itself costing no measurable time.
+
 ## Client Protocol
 
 ### Subscribe

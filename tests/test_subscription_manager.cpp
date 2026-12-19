@@ -658,3 +658,29 @@ INSTANTIATE_TEST_SUITE_P(engines, remove_lease_batch_engines,
                          ::testing::Values(sidecar::engine_type::pstree,
                                            sidecar::engine_type::atree,
                                            sidecar::engine_type::betree));
+
+// run_engine_maintenance() does nothing until the engine asks, then re-indexes under the
+// exclusive lock; searching through acquire_tree() keeps returning the same matches.
+TEST(subscription_manager, run_engine_maintenance_reindexes_when_due) {
+    sidecar::subscription_manager mgr(sample_attributes(), "out", make_log(), sidecar::engine_type::pstree);
+    mgr.subscribe("location = \"lab\" and temperature > 99.0", "c1");
+    mgr.subscribe("temperature > 50.0", "c1");
+    EXPECT_EQ(mgr.run_engine_maintenance(), 0u);
+    int mismatches = 0;
+    bool due = false;
+    for (int i = 0; i < 200000 && !due; ++i) {
+        auto guard = mgr.acquire_tree();
+        auto e = guard->make_event();
+        const double t = (i % 1000) / 10.0;
+        e->with_float("temperature", t);
+        e->with_string("location", i % 2 ? "lab" : "field");
+        auto ids = guard->search(*e);
+        const std::size_t want = (i % 2 == 1 && t > 99.0 ? 1 : 0) + (t > 50.0 ? 1 : 0);
+        if (ids.size() != want) ++mismatches;
+        due = guard->maintenance_due();
+    }
+    ASSERT_TRUE(due);
+    EXPECT_EQ(mgr.run_engine_maintenance(), 1u);
+    EXPECT_EQ(mgr.run_engine_maintenance(), 0u); // no longer due
+    EXPECT_EQ(mismatches, 0);
+}

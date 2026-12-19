@@ -154,6 +154,12 @@ public:
     // comment for the usage contract.
     tree_read_guard acquire_tree() const;
 
+    // Runs the engine's maintain() under the exclusive lock if maintenance_due() still holds
+    // once the lock is taken (several workers may notice at once). Called by a worker that saw
+    // maintenance_due() under its read guard, after releasing it - never while holding one.
+    // Returns how many subscriptions the engine re-indexed.
+    std::size_t run_engine_maintenance();
+
     // Output subject for `id` if it is still an active subscription right now, nullopt
     // otherwise (e.g. removed between a worker's search() and this call - already an expected,
     // silently-handled case at every call site, not a new failure mode). Cheap: a brief

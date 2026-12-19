@@ -336,6 +336,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
         bool already_reserved = false;
         std::size_t reserved_bytes = 0;
         std::size_t adaptive_matched_row_count = 0;
+        bool engine_maintenance_due = false;
 
         {
             // Synchronous, lock-protected read access to the current live tree. tree_guard's
@@ -403,7 +404,10 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                     }
                 }
             }
+            engine_maintenance_due = tree_guard->maintenance_due();
         }
+        // Only after the read guard is gone: run_engine_maintenance() takes the exclusive lock.
+        if (engine_maintenance_due) m_sub_mgr.run_engine_maintenance();
 
         if (adaptive_no_match) {
             m_processed.fetch_add(1, std::memory_order_relaxed);
