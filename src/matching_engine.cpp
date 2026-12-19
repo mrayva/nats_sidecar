@@ -576,20 +576,25 @@ public:
         push(name, pstree::Value(value));
     }
     // By slot (pstree_matching_engine::attribute_slot()): no name lookup at all.
+    // Rows of one batch fill the same slots with the same types in the same order, so the
+    // event keeps its pairs between rows (reset() only forgets them) and each value is assigned
+    // into the pair already there - a string reuses its buffer. Building every pair afresh
+    // (a temporary Value moved in, then destroyed again by clear()) showed up on its own in
+    // the match path's profile.
     void with_boolean_at(std::size_t slot, std::string_view, bool value) override {
-        m_event.push_back({slot, pstree::Value(value)});
+        assign<bool>(slot, value);
     }
     void with_integer_at(std::size_t slot, std::string_view, int64_t value) override {
-        m_event.push_back({slot, pstree::Value(static_cast<std::int64_t>(value))});
+        assign<std::int64_t>(slot, value);
     }
     void with_float_at(std::size_t slot, std::string_view, double value) override {
-        m_event.push_back({slot, pstree::Value(value)});
+        assign<double>(slot, value);
     }
     void with_string_at(std::size_t slot, std::string_view, std::string_view value) override {
-        m_event.push_back({slot, pstree::Value(std::string(value))});
+        assign<std::string>(slot, value);
     }
     void with_decimal_at(std::size_t slot, std::string_view, const pstree::Int256& value) override {
-        m_event.push_back({slot, pstree::Value(value)});
+        assign<pstree::Int256>(slot, value);
     }
     void with_string_list(std::string_view name, const std::vector<std::string>&) override {
         throw matching_engine_error(
@@ -605,20 +610,45 @@ public:
     // already IS correct.
     void with_undefined(std::string_view) override {}
 
-    pstree::IndexedEvent& native() { return m_event; }
-    void reset() { m_event.clear(); }
+    // The event as populated since the last reset(). Pairs kept from a longer earlier row are
+    // dropped here, the only time a pair is destroyed before the sink is.
+    pstree::IndexedEvent& native() {
+        if (m_used < m_event.size()) m_event.resize(m_used);
+        return m_event;
+    }
+    void reset() { m_used = 0; }
 
 private:
+    // The next pair to fill: one kept from an earlier row, or a new one.
+    pstree::IndexedEventPair& next_pair(std::size_t slot) {
+        pstree::IndexedEventPair& pair =
+            m_used < m_event.size() ? m_event[m_used] : m_event.emplace_back();
+        ++m_used;
+        pair.index = slot;
+        return pair;
+    }
+
+    template <typename T, typename Arg>
+    void assign(std::size_t slot, const Arg& value) {
+        pstree::IndexedEventPair& pair = next_pair(slot);
+        if (T* current = std::get_if<T>(&pair.val)) {
+            *current = value;
+        } else {
+            pair.val.emplace<T>(value);
+        }
+    }
+
     // A name outside PSTDynamic's schema is dropped here; PSTDynamic ignored such a pair
     // anyway (no subscription can reference one - insertSubscription rejects that).
     void push(std::string_view name, pstree::Value value) {
         if (const std::size_t* slot = m_slots.find(name)) {
-            m_event.push_back({*slot, std::move(value)});
+            next_pair(*slot).val = std::move(value);
         }
     }
 
     const small_attr_map<std::size_t>& m_slots;
     pstree::IndexedEvent m_event;
+    std::size_t m_used = 0; // pairs of m_event populated since the last reset()
 };
 
 // Attribute name -> PSTDynamic schema position, for every attribute build_pstree_schema() put

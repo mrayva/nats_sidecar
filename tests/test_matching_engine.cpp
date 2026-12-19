@@ -1,6 +1,7 @@
 #include "matching_engine.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -317,6 +318,76 @@ TEST(matching_engine, pstree_null_only_and_off_schema_attributes) {
     sink->with_float("trade_price", 100.0);
     sink->with_integer("trade_volume", 5);
     EXPECT_EQ(engine->search_count(*sink), 3u);
+}
+
+// One pstree sink reused across events keeps its pairs and assigns into them (see
+// pstree_event_sink). Every event must match exactly as it would in a fresh sink: after a longer
+// event, after a string longer or shorter than the previous one in that pair, after a pair
+// whose slot now holds another type, and with by-name and by-slot calls mixed.
+TEST(matching_engine, pstree_reused_sink_matches_like_a_fresh_one) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    const std::string long_symbol = "a-symbol-much-longer-than-any-small-string-buffer";
+    engine->insert(1, "symbol = \"AAPL\"");
+    engine->insert(2, "symbol = \"" + long_symbol + "\"");
+    engine->insert(3, "trade_volume = 5");
+    engine->insert(4, "trade_price > 50.0 and symbol is null");
+    engine->insert(5, "trade_price > 50.0");
+    const std::size_t price = *engine->attribute_slot("trade_price");
+    const std::size_t volume = *engine->attribute_slot("trade_volume");
+    const std::size_t symbol = *engine->attribute_slot("symbol");
+    const std::size_t active = *engine->attribute_slot("active");
+
+    using fill = std::function<void(sidecar::event_sink&)>;
+    const std::vector<fill> events = {
+        [&](auto& e) {
+            e.with_float_at(price, "trade_price", 100.0);
+            e.with_integer_at(volume, "trade_volume", 5);
+            e.with_string_at(symbol, "symbol", "AAPL");
+            e.with_boolean_at(active, "active", true);
+        },
+        // Shorter, and the second pair (an integer last time) now holds a long string.
+        [&](auto& e) {
+            e.with_float_at(price, "trade_price", 100.0);
+            e.with_string_at(symbol, "symbol", long_symbol);
+        },
+        // By name, one pair.
+        [&](auto& e) { e.with_integer("trade_volume", 5); },
+        // A short string where the long one was.
+        [&](auto& e) {
+            e.with_string_at(symbol, "symbol", "AAPL");
+            e.with_float_at(price, "trade_price", 10.0);
+        },
+        // Mixed: by name then by slot, longer than the previous event again.
+        [&](auto& e) {
+            e.with_float("trade_price", 75.0);
+            e.with_integer_at(volume, "trade_volume", 6);
+            e.with_boolean_at(active, "active", false);
+        },
+        [&](auto&) {},
+        [&](auto& e) { e.with_string_at(symbol, "symbol", long_symbol); },
+    };
+    const std::vector<std::vector<uint64_t>> expected = {{1, 3, 5}, {2, 5}, {3}, {1}, {4, 5}, {}, {2}};
+
+    auto sorted = [](std::vector<uint64_t> ids) {
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    auto reused = engine->make_event();
+    for (int pass = 0; pass < 2; ++pass) {
+        for (std::size_t i = 0; i < events.size(); ++i) {
+            auto fresh = engine->make_event();
+            events[i](*fresh);
+            events[i](*reused);
+            const auto want = sorted(engine->search(*fresh));
+            EXPECT_EQ(want, expected[i]) << "event " << i;
+            EXPECT_EQ(sorted(engine->search(*reused)), want) << "pass " << pass << " event " << i;
+        }
+    }
+    // search_count() resets the sink the same way.
+    events[0](*reused);
+    EXPECT_EQ(engine->search_count(*reused), 3u);
+    events[2](*reused);
+    EXPECT_EQ(sorted(engine->search(*reused)), (std::vector<uint64_t>{3}));
 }
 
 // The synthetic-clause translate/dedup fast-path flag must come back OFF once the last OR'd
