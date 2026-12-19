@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <random>
 
 // ArrowColumnarRows must satisfy zerialize's structural Reader concept for it to plug into the
 // generic matching pipeline at all - checked here so a regression fails immediately with a clear
@@ -970,4 +971,124 @@ TEST(event_bridge_arrow, every_single_byte_corruption_is_handled_safely) {
     }
     // Sanity: the sweep really exercised the rejection path, not just harmless padding bytes.
     EXPECT_GT(rejected, 0u);
+}
+
+// --- String-column validation: the cheaper equivalent of ValidateFull() ---
+// arrow_detail::validate_batch_full() replaces Arrow's per-value UTF-8 check on null-free string
+// columns with one whole-range check plus a character-boundary check. It must accept and reject
+// exactly what ValidateFull() does.
+
+namespace {
+
+// A STRING array over raw (possibly invalid) offsets and bytes - no validation on construction.
+std::shared_ptr<arrow::StringArray> raw_string_array(const std::vector<int32_t>& offsets,
+                                                     const std::string& bytes) {
+    auto off_buf = arrow::Buffer::FromVector(offsets);
+    auto data_buf = arrow::Buffer::FromString(bytes);
+    return std::make_shared<arrow::StringArray>(static_cast<int64_t>(offsets.size()) - 1,
+                                                off_buf, data_buf);
+}
+
+std::vector<char> stream_of(const std::shared_ptr<arrow::Array>& column) {
+    return build_arrow_ipc_stream({"symbol"}, {column});
+}
+
+} // namespace
+
+TEST(arrow_columnar_rows, accepts_multibyte_utf8_strings) {
+    auto stream = stream_of(string_array({std::string("caf\xc3\xa9"), std::string(""),
+                                          std::string("\xe2\x82\xac" "5"), std::string("\xf0\x9f\x98\x80")}));
+    sidecar::ArrowColumnarRows rows(as_span(stream));
+    EXPECT_EQ(rows.size(), 4u);
+}
+
+TEST(arrow_columnar_rows, rejects_invalid_utf8_inside_a_value) {
+    auto stream = stream_of(raw_string_array({0, 4, 8}, std::string("abcd" "ef\xff" "h")));
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+// The whole data range "a\xc3\xa9b" is valid UTF-8, but offsets [0, 2, 4] split the 2-byte "é":
+// value 0 is "a\xc3" (truncated) and value 1 is "\xa9b" (starts on a continuation byte).
+TEST(arrow_columnar_rows, rejects_value_split_inside_a_multibyte_character) {
+    auto column = raw_string_array({0, 2, 4}, std::string("a\xc3\xa9" "b"));
+    EXPECT_FALSE(column->ValidateFull().ok());  // Arrow itself rejects it too
+    auto stream = stream_of(column);
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+TEST(arrow_columnar_rows, rejects_non_monotonic_string_offsets) {
+    auto stream = stream_of(raw_string_array({0, 6, 3, 8}, std::string("abcdefgh")));
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+TEST(arrow_columnar_rows, rejects_negative_first_string_offset) {
+    auto stream = stream_of(raw_string_array({-4, 4, 8}, std::string("abcdefgh")));
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
+}
+
+// A column with nulls keeps Arrow's own check, which ignores the bytes under a null slot.
+TEST(arrow_columnar_rows, string_column_with_nulls_ignores_bytes_under_null_slot) {
+    auto off_buf = arrow::Buffer::FromVector(std::vector<int32_t>{0, 2, 3, 5});
+    auto data_buf = arrow::Buffer::FromString(std::string("ab\xff" "cd"));
+    uint8_t validity = 0b101;  // row 1 (the 0xff byte) is null
+    auto bitmap = arrow::Buffer::FromString(std::string(1, static_cast<char>(validity)));
+    auto column = std::make_shared<arrow::StringArray>(3, off_buf, data_buf, bitmap, 1);
+    ASSERT_TRUE(column->ValidateFull().ok());
+    auto stream = stream_of(column);
+    sidecar::ArrowColumnarRows rows(as_span(stream));
+    EXPECT_EQ(rows.size(), 3u);
+
+    // ...but invalid UTF-8 in a non-null value of such a column is still rejected.
+    auto bad = std::make_shared<arrow::StringArray>(
+        3, off_buf, arrow::Buffer::FromString(std::string("a\xff" "xcd")), bitmap, 1);
+    auto bad_stream = stream_of(bad);
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(bad_stream)), std::runtime_error);
+}
+
+// Differential check: on random null-free columns - bytes drawn mostly from ASCII and UTF-8
+// lead/continuation bytes, offsets mostly valid but sometimes shuffled or out of range - the fast
+// check must agree with Arrow's ValidateFull() on every one.
+TEST(arrow_columnar_rows, string_validation_agrees_with_arrow_validate_full) {
+    std::mt19937 rng(12345);
+    const unsigned char alphabet[] = {'a', 'Z', '0', 0x7f, 0xc3, 0xa9, 0xe2, 0x82, 0xac,
+                                      0xf0, 0x9f, 0x98, 0x80, 0xc0, 0xed, 0xa0, 0xf5, 0xff};
+    const std::vector<std::string> good = {"a", "caf\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", ""};
+    int accepted = 0, rejected = 0;
+    for (int iter = 0; iter < 20000; ++iter) {
+        std::string bytes;
+        std::vector<int32_t> offsets{0};
+        const int n = static_cast<int>(rng() % 6);
+        for (int v = 0; v < n; ++v) {
+            if (rng() % 2) {
+                bytes += good[rng() % good.size()];
+            } else {
+                for (int k = static_cast<int>(rng() % 4); k > 0; --k) {
+                    bytes += static_cast<char>(alphabet[rng() % sizeof(alphabet)]);
+                }
+            }
+            offsets.push_back(static_cast<int32_t>(bytes.size()));
+        }
+        switch (rng() % 8) {
+            case 0:  // move one boundary by +-1
+                if (n > 0) offsets[1 + rng() % n] += (rng() % 2) ? 1 : -1;
+                break;
+            case 1:  // start past zero
+                if (n > 0 && offsets[0] < offsets[1]) offsets[0] += 1;
+                break;
+            case 2:  // swap two offsets
+                if (n > 1) std::swap(offsets[1 + rng() % n], offsets[1 + rng() % n]);
+                break;
+            default:
+                break;
+        }
+        auto column = raw_string_array(offsets, bytes);
+        if (!column->Validate().ok()) continue;  // the fast check's precondition
+        const bool arrow_ok = column->ValidateFull().ok();
+        const bool fast_ok = sidecar::arrow_detail::validate_null_free_string_column(*column).ok();
+        ASSERT_EQ(arrow_ok, fast_ok) << "iter " << iter << " bytes size " << bytes.size();
+        (arrow_ok ? accepted : rejected) += 1;
+    }
+    // Both outcomes were exercised in volume.
+    EXPECT_GT(accepted, 2000);
+    EXPECT_GT(rejected, 2000);
 }
