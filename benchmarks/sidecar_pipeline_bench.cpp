@@ -95,6 +95,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <sys/resource.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -506,6 +507,10 @@ int main(int argc, char** argv) {
     // measures processing throughput, not backpressure behavior.
     cfg.input_queue_max_messages = total_batches + 100;
     cfg.input_queue_max_bytes = 2ull * 1024 * 1024 * 1024;
+    // Raised far above the defaults (1024 tasks / 64 MiB) so publish backpressure never drops
+    // work. The cost: with publish=real at server-bound fan-out, the I/O thread's backlog grows
+    // to GBs and workers allocate cold memory, inflating avg_match_us (+46% measured at 3000
+    // mixed subs, 2M rows; equal to publish=fake under the default caps) - see peak_rss below.
     cfg.publish_max_inflight = 100000;
     cfg.publish_max_inflight_bytes = 2ull * 1024 * 1024 * 1024;
 
@@ -595,6 +600,12 @@ int main(int argc, char** argv) {
                (unsigned long long)drained.publish_tasks_dropped,
                (unsigned long long)drained.publish_failures, drain_seconds,
                drain_seconds > 0 ? static_cast<double>(drained.published) / drain_seconds : 0.0);
+
+    // Peak RSS of the whole run. Far above the fake-publish figure means publishes backed up
+    // (see the publish caps above), and avg_match_us then includes cold-memory cost.
+    struct rusage usage {};
+    getrusage(RUSAGE_SELF, &usage);
+    std::printf("peak_rss_mb=%.1f\n", static_cast<double>(usage.ru_maxrss) / 1024.0); // KiB on Linux
 
     pool.stop();
     work_guard.reset();
