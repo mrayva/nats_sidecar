@@ -18,6 +18,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <thread>
 
 // ArrowColumnarRows must satisfy zerialize's structural Reader concept for it to plug into the
 // generic matching pipeline at all - checked here so a regression fails immediately with a clear
@@ -1255,4 +1256,148 @@ TEST(event_bridge_arrow, pstree_direct_fill_matches_populate_event) {
         direct_sink->as_pstree()->reset();
     }
     EXPECT_EQ(n, 4u);
+}
+
+// --- per-thread schema cache (ArrowColumnarRows::open_cached) ---
+// A message whose schema bytes equal the worker thread's last schema is decoded against the cached
+// Schema. It must read exactly what the full path reads, reject exactly what it rejects, and never
+// apply a cached schema to a message with a different one.
+
+namespace {
+
+// Every column of `rows`, as Arrow arrays, plus its column names.
+std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>> columns_of(
+    sidecar::ArrowColumnarRows& rows) {
+    std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>> out;
+    for (std::size_t i = 0; i < rows.mapKeys().size(); ++i) {
+        const arrow::Array* column = rows.column_array(i);
+        out.emplace_back(std::string(rows.key_at(i)), arrow::MakeArray(column->data()));
+    }
+    return out;
+}
+
+// How a stream reads on a thread whose cache is empty: the full path, nothing cached yet.
+std::optional<std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>>> read_on_fresh_thread(
+    const std::vector<char>& stream) {
+    std::optional<std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>>> out;
+    std::thread([&] {
+        try {
+            sidecar::ArrowColumnarRows rows(as_span(stream));
+            out = columns_of(rows);
+        } catch (const std::runtime_error&) {
+        }
+    }).join();
+    return out;
+}
+
+bool same_columns(const std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>>& a,
+                  const std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].first != b[i].first || !a[i].second->Equals(*b[i].second)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TEST(arrow_columnar_rows, schema_cache_reads_like_the_full_path) {
+    std::mt19937 rng(99);
+    // Streams over a few schemas - same names with other types, other names, other orders - and
+    // random values (some invalid string columns), in random order, all on one thread so the
+    // cache is hit, missed and replaced. Each must read (or be rejected) as on a fresh thread.
+    auto make_stream = [&](int shape) {
+        const int n = static_cast<int>(rng() % 6);
+        std::vector<std::optional<int64_t>> ints;
+        std::vector<std::optional<double>> doubles;
+        std::vector<std::optional<std::string>> strs;
+        for (int i = 0; i < n; ++i) {
+            ints.push_back(rng() % 5 == 0 ? std::nullopt : std::optional<int64_t>(rng() % 1000));
+            doubles.push_back(rng() % 5 == 0 ? std::nullopt : std::optional<double>(rng() % 1000 / 7.0));
+            strs.push_back(std::string("s") + std::to_string(rng() % 50));
+        }
+        switch (shape) {
+            case 0: return build_arrow_ipc_stream({"x", "sym"}, {int64_array(ints), string_array(strs)});
+            case 1: return build_arrow_ipc_stream({"x", "sym"}, {double_array(doubles), string_array(strs)});
+            case 2: return build_arrow_ipc_stream({"sym", "x"}, {string_array(strs), int64_array(ints)});
+            case 3: return build_arrow_ipc_stream({"y", "sym"}, {int64_array(ints), string_array(strs)});
+            case 4: {  // shape 0's schema, string offsets out of order
+                std::string bytes = "abcdefgh";
+                return build_arrow_ipc_stream({"x", "sym"},
+                    {int64_array({1, 2, 3}), raw_string_array({0, 6, 3, 8}, bytes)});
+            }
+            default: {  // shape 0's schema, invalid UTF-8
+                return build_arrow_ipc_stream({"x", "sym"},
+                    {int64_array({1, 2}), raw_string_array({0, 2, 4}, std::string("ab\xff" "d"))});
+            }
+        }
+    };
+    int read = 0, rejected = 0;
+    for (int iter = 0; iter < 400; ++iter) {
+        // Runs of the same shape, so most messages hit a warm cache.
+        const int shape = static_cast<int>(rng() % 6);
+        for (int k = 0; k < 1 + static_cast<int>(rng() % 4); ++k) {
+            const auto stream = make_stream(shape);
+            const auto want = read_on_fresh_thread(stream);
+            std::optional<std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>>> got;
+            try {
+                sidecar::ArrowColumnarRows rows(as_span(stream));
+                got = columns_of(rows);
+            } catch (const std::runtime_error&) {
+            }
+            ASSERT_EQ(got.has_value(), want.has_value()) << "iter " << iter << " shape " << shape;
+            if (got) {
+                ASSERT_TRUE(same_columns(*got, *want)) << "iter " << iter << " shape " << shape;
+                ++read;
+            } else {
+                ++rejected;
+            }
+        }
+    }
+    EXPECT_GT(read, 300);
+    EXPECT_GT(rejected, 100);
+}
+
+// With the cache warm for a schema, a message with that same schema is still rejected for a second
+// RecordBatch, and a schema-only stream still reads as empty.
+TEST(arrow_columnar_rows, schema_cache_keeps_stream_level_checks) {
+    auto warm = build_arrow_ipc_stream({"x"}, {int64_array({1, 2})});
+    sidecar::ArrowColumnarRows first(as_span(warm));
+    sidecar::ArrowColumnarRows again(as_span(warm));
+    EXPECT_EQ(again.size(), 2u);
+
+    auto schema = arrow::schema({arrow::field("x", arrow::int64(), true)});
+    auto batch = arrow::RecordBatch::Make(schema, 2, {int64_array({1, 2})});
+    auto sink = *arrow::io::BufferOutputStream::Create();
+    auto writer = *arrow::ipc::MakeStreamWriter(sink, schema);
+    ASSERT_TRUE(writer->WriteRecordBatch(*batch).ok());
+    ASSERT_TRUE(writer->WriteRecordBatch(*batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+    auto two = *sink->Finish();
+    std::vector<char> two_batches(two->data(), two->data() + two->size());
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(two_batches)), std::runtime_error);
+
+    auto schema_only = std::vector<char>();
+    {
+        auto s2 = *arrow::io::BufferOutputStream::Create();
+        auto w2 = *arrow::ipc::MakeStreamWriter(s2, schema);
+        ASSERT_TRUE(w2->Close().ok());
+        auto b2 = *s2->Finish();
+        schema_only.assign(b2->data(), b2->data() + b2->size());
+    }
+    sidecar::ArrowColumnarRows none(as_span(schema_only));
+    EXPECT_EQ(none.size(), 0u);
+}
+
+// The vectorized offsets check computes steps in wrapping 32-bit arithmetic; offsets outside the
+// data buffer must still be rejected even where a step would wrap to "in order".
+TEST(arrow_columnar_rows, string_offsets_whose_steps_would_wrap_are_rejected) {
+    auto column = raw_string_array({0, 2000000000, -2000000000, 3}, std::string("abc"));
+    EXPECT_FALSE(sidecar::arrow_detail::validate_null_free_string_column(*column).ok());
+    EXPECT_FALSE(column->ValidateFull().ok());
+    auto high = raw_string_array({0, 1, 2147483647, 3}, std::string("abc"));
+    EXPECT_FALSE(sidecar::arrow_detail::validate_null_free_string_column(*high).ok());
+    // In order and below the buffer's end, but starting before it.
+    auto low = raw_string_array({-4, 1, 3}, std::string("abc"));
+    EXPECT_FALSE(sidecar::arrow_detail::validate_null_free_string_column(*low).ok());
 }

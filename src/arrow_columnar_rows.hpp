@@ -94,6 +94,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -162,9 +163,21 @@ inline arrow::Status validate_null_free_string_column(const arrow::StringArray& 
     const auto& data_buf = column.data()->buffers[2];
     const int64_t data_size = data_buf ? data_buf->size() : 0;
     const int32_t* off = column.raw_value_offsets();
-    bool ok = off[0] >= 0 && off[len] <= data_size;
-    for (int64_t i = 0; i < len; ++i) ok &= off[i] <= off[i + 1];
-    if (!ok) return arrow::Status::Invalid("string column offsets out of order or out of bounds");
+    // Offsets non-decreasing and inside the data buffer, as one min/max/step reduction GCC
+    // vectorizes (a running `ok &= off[i] <= off[i + 1]` it does not, even at -O3: ~2.4x
+    // slower). Every offset in [0, data_size] means no step can wrap below, so the wrapping
+    // 32-bit step is exact; without the range check, 0, 2e9, -2e9, 3 would wrap to "in order".
+    int32_t lo = off[len], hi = off[len], step = 0;
+    for (int64_t i = 0; i < len; ++i) {
+        const int32_t a = off[i];
+        lo = a < lo ? a : lo;
+        hi = a > hi ? a : hi;
+        const auto d = static_cast<int32_t>(static_cast<uint32_t>(off[i + 1]) - static_cast<uint32_t>(a));
+        step = d < step ? d : step;
+    }
+    if (lo < 0 || hi > data_size || step < 0) {
+        return arrow::Status::Invalid("string column offsets out of order or out of bounds");
+    }
     if (off[len] == off[0]) return arrow::Status::OK();
 
     const uint8_t* data = data_buf->data();
@@ -200,6 +213,33 @@ inline arrow::Status validate_batch_full(const arrow::RecordBatch& batch) {
         }
     }
     return arrow::Status::OK();
+}
+
+// Per worker thread: the last IPC stream's schema message (its flatbuffer bytes) and the Schema
+// decoded from it, so a message with byte-identical schema bytes - every message, for a producer
+// with a fixed schema - skips decoding its schema again (~470 ns of a ~3.1 us message open).
+// Only kept for schemas ArrowColumnarRows accepts: native endian, at least one field, every
+// field a supported (never dictionary-encoded) type - see ArrowColumnarRows::open_cached().
+struct ipc_schema_cache {
+    std::vector<std::uint8_t> bytes;
+    std::shared_ptr<arrow::Schema> schema;
+};
+inline ipc_schema_cache& thread_schema_cache() {
+    static thread_local ipc_schema_cache cache;
+    return cache;
+}
+
+inline bool cacheable_schema(const arrow::Schema& schema) {
+    if (schema.num_fields() == 0 || !schema.is_native_endian()) return false;
+    for (const auto& field : schema.fields()) {
+        if (!is_supported_type(field->type()->id())) return false;
+    }
+    return true;
+}
+
+inline bool same_bytes(const arrow::Buffer& buffer, const std::vector<std::uint8_t>& bytes) {
+    return static_cast<std::size_t>(buffer.size()) == bytes.size() &&
+           (bytes.empty() || std::memcmp(buffer.data(), bytes.data(), bytes.size()) == 0);
 }
 
 } // namespace arrow_detail
@@ -454,51 +494,13 @@ public:
     explicit ArrowColumnarRows(std::span<const char> payload) {
         auto buffer = std::make_shared<arrow::Buffer>(
             reinterpret_cast<const uint8_t*>(payload.data()), static_cast<int64_t>(payload.size()));
-        auto stream = std::make_shared<arrow::io::BufferReader>(buffer);
-        auto reader_result = arrow::ipc::RecordBatchStreamReader::Open(stream);
-        if (!reader_result.ok()) {
-            throw std::runtime_error(
-                "ArrowColumnarRows: failed to open IPC stream: " + reader_result.status().ToString());
-        }
-        auto reader = *reader_result;
-        auto status = reader->ReadNext(&batch_);
-        if (!status.ok()) {
-            throw std::runtime_error(
-                "ArrowColumnarRows: failed to read RecordBatch: " + status.ToString());
-        }
+        std::shared_ptr<arrow::Buffer> schema_bytes;
+        if (!open_cached(buffer, schema_bytes)) open_full(buffer, schema_bytes);
         // A null batch here is a real, documented case, not an error - a zero-field schema
         // yields no RecordBatch at all from ReadNext(), even on success (see pg_arrow.cpp's own
         // arrow_to_jsonb() for the identical check). Treated as a valid, empty (0 rows, 0
         // columns) batch: n_/keys_/key_views_/columns_ all stay at their default-empty state.
         if (!batch_) return;
-
-        // The payload is untrusted wire input. The IPC reader checks message framing and that
-        // every buffer lies inside the message body, but not what the buffers SAY: a string
-        // column whose offsets point past its data buffer decodes without error and then reads
-        // out of bounds (a segfault, or another message's bytes copied into a published row) the
-        // moment a cell is touched. ValidateFull() checks offsets, lengths and UTF-8 against the
-        // real buffer sizes - O(batch bytes), the same order as the decode that follows anyway.
-        // validate_batch_full() is ValidateFull() with a cheaper, equivalent check for null-free
-        // string columns (Arrow's per-value UTF-8 check was most of the validation cost).
-        status = arrow_detail::validate_batch_full(*batch_);
-        if (!status.ok()) {
-            throw std::runtime_error(
-                "ArrowColumnarRows: invalid RecordBatch: " + status.ToString());
-        }
-
-        // One RecordBatch per message is the contract (what pg_arrow's rows_to_arrow() emits).
-        // A further batch used to be silently ignored - its rows never matched or published while
-        // the message was still acked - so reject the whole message instead.
-        std::shared_ptr<arrow::RecordBatch> extra;
-        status = reader->ReadNext(&extra);
-        if (!status.ok()) {
-            throw std::runtime_error(
-                "ArrowColumnarRows: failed to read past the RecordBatch: " + status.ToString());
-        }
-        if (extra) {
-            throw std::runtime_error(
-                "ArrowColumnarRows: IPC stream holds more than one RecordBatch; send one per message");
-        }
 
         n_ = batch_->num_rows();
         const int num_columns = batch_->num_columns();
@@ -594,6 +596,92 @@ public:
     iterator end()   { return iterator{this, n_}; }
 
 private:
+    // The message's schema, when byte-identical to this worker thread's last one, is not decoded
+    // again: the record batch is decoded against the cached Schema. Anything else - a different
+    // or first schema, no batch, a further message, any decode or validation error - returns
+    // false and the caller takes open_full(), so every unusual stream gets exactly the full
+    // path's handling and error. `schema_bytes`: the stream's schema message, for open_full() to
+    // cache. The batch is the same one RecordBatchStreamReader decodes (same Message, Schema and
+    // IpcReadOptions), and still passes validate_batch_full().
+    bool open_cached(const std::shared_ptr<arrow::Buffer>& buffer,
+                     std::shared_ptr<arrow::Buffer>& schema_bytes) {
+        auto messages = arrow::ipc::MessageReader::Open(std::make_shared<arrow::io::BufferReader>(buffer));
+        auto first = messages->ReadNextMessage();
+        if (!first.ok() || !*first || (*first)->type() != arrow::ipc::MessageType::SCHEMA ||
+            (*first)->body_length() != 0 || !(*first)->metadata()) {
+            return false;
+        }
+        schema_bytes = (*first)->metadata();
+        const auto& cache = arrow_detail::thread_schema_cache();
+        if (!cache.schema || !arrow_detail::same_bytes(*schema_bytes, cache.bytes)) return false;
+        auto second = messages->ReadNextMessage();
+        if (!second.ok() || !*second || (*second)->type() != arrow::ipc::MessageType::RECORD_BATCH) {
+            return false;
+        }
+        arrow::ipc::DictionaryMemo memo;
+        auto batch = arrow::ipc::ReadRecordBatch(**second, cache.schema, &memo,
+                                                 arrow::ipc::IpcReadOptions::Defaults());
+        if (!batch.ok() || !*batch) return false;
+        auto third = messages->ReadNextMessage();
+        if (!third.ok() || *third) return false;
+        if (!arrow_detail::validate_batch_full(**batch).ok()) return false;
+        batch_ = std::move(*batch);
+        return true;
+    }
+
+    // The stream through arrow::ipc::RecordBatchStreamReader, checked in full; throws on any
+    // problem. On success with a cacheable schema, `schema_bytes` and the decoded Schema become
+    // this thread's cache for open_cached().
+    void open_full(const std::shared_ptr<arrow::Buffer>& buffer,
+                   const std::shared_ptr<arrow::Buffer>& schema_bytes) {
+        auto stream = std::make_shared<arrow::io::BufferReader>(buffer);
+        auto reader_result = arrow::ipc::RecordBatchStreamReader::Open(stream);
+        if (!reader_result.ok()) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: failed to open IPC stream: " + reader_result.status().ToString());
+        }
+        auto reader = *reader_result;
+        auto status = reader->ReadNext(&batch_);
+        if (!status.ok()) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: failed to read RecordBatch: " + status.ToString());
+        }
+        if (!batch_) return;  // zero-field schema: see the constructor
+
+        // The payload is untrusted wire input. The IPC reader checks message framing and that
+        // every buffer lies inside the message body, but not what the buffers SAY: a string
+        // column whose offsets point past its data buffer decodes without error and then reads
+        // out of bounds (a segfault, or another message's bytes copied into a published row) the
+        // moment a cell is touched. ValidateFull() checks offsets, lengths and UTF-8 against the
+        // real buffer sizes - O(batch bytes), the same order as the decode that follows anyway.
+        // validate_batch_full() is ValidateFull() with a cheaper, equivalent check for null-free
+        // string columns (Arrow's per-value UTF-8 check was most of the validation cost).
+        status = arrow_detail::validate_batch_full(*batch_);
+        if (!status.ok()) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: invalid RecordBatch: " + status.ToString());
+        }
+
+        // One RecordBatch per message is the contract (what pg_arrow's rows_to_arrow() emits).
+        // A further batch used to be silently ignored - its rows never matched or published while
+        // the message was still acked - so reject the whole message instead.
+        std::shared_ptr<arrow::RecordBatch> extra;
+        status = reader->ReadNext(&extra);
+        if (!status.ok()) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: failed to read past the RecordBatch: " + status.ToString());
+        }
+        if (extra) {
+            throw std::runtime_error(
+                "ArrowColumnarRows: IPC stream holds more than one RecordBatch; send one per message");
+        }
+        if (schema_bytes && arrow_detail::cacheable_schema(*reader->schema())) {
+            auto& cache = arrow_detail::thread_schema_cache();
+            cache.bytes.assign(schema_bytes->data(), schema_bytes->data() + schema_bytes->size());
+            cache.schema = reader->schema();
+        }
+    }
+
     std::optional<std::size_t> find_index(std::string_view key) const {
         for (std::size_t i = 0; i < key_views_.size(); ++i) {
             if (key_views_[i] == key) return i;
