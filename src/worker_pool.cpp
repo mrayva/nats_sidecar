@@ -33,7 +33,7 @@ void append_pub_frame(std::string& wire, const std::string& subject,
 }
 
 // Same frame, subject built in place as "<prefix>.<id>" - what every matched row's publish
-// actually uses (see worker_loop()'s publish coroutine). Equivalent to formatting the subject
+// actually uses (see drain_publish_jobs()). Equivalent to formatting the subject
 // with subscription_manager::output_subject() first, minus a heap-allocated string per id.
 //
 // Runs on the single I/O thread once per published frame - the output side's binding constraint
@@ -117,6 +117,11 @@ worker_pool::worker_pool(asio::io_context& ioc, const config& cfg,
       m_output_stream_enabled(cfg.output_stream_enabled)
 {
     if (m_thread_count == 0) m_thread_count = 1;
+    m_publish_dispatch->conn = m_conn;
+    m_publish_dispatch->log = m_log;
+    m_publish_dispatch->counters = m_publish_counters;
+    m_publish_dispatch->backpressure_timeout = m_publish_backpressure_timeout;
+    m_publish_dispatch->chunk_bytes = m_publish_chunk_bytes;
 }
 
 worker_pool::~worker_pool() {
@@ -274,6 +279,140 @@ worker_pool::stats worker_pool::get_stats() const {
     };
 }
 
+void worker_pool::submit_publish_job(publish_job job) {
+    auto& d = *m_publish_dispatch;
+    const std::size_t reserved = job.reserved_bytes;
+    if (!d.jobs.enqueue(std::move(job))) {
+        // Allocation failure inside the queue: nothing was handed off, so give the reservation
+        // back here and count it like a failed publish (a js message stays unacked).
+        release_reserved_publish_capacity(reserved);
+        m_publish_counters->publish_failures.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // Only the worker that flips `scheduled` false -> true posts a drain; every other one just
+    // leaves its job for the drain already scheduled or running. acq_rel on both this exchange and
+    // the drain's own clearing exchange is what makes the hand-off lossless - see
+    // drain_publish_jobs().
+    if (!d.scheduled.exchange(true, std::memory_order_acq_rel)) {
+        asio::co_spawn(m_ioc, drain_publish_jobs(m_publish_dispatch), asio::detached);
+    }
+}
+
+// Runs on the I/O thread. At most one drain is active at a time: a new one is only posted after
+// the previous one cleared `scheduled`, and a drain clears it only once it holds no jobs and no
+// buffered frames. Per job, the observable contract is the one the old per-message publish
+// coroutine had: frames are written in bounded chunks (publish_chunk_bytes), the job's reservation
+// is released once its frames are written or have failed, `published` counts a job's frames only
+// if all of them were written, every failed job counts one publish_failure, and its JetStream
+// message is acked only after a successful write. What changes is that consecutive jobs share
+// writes, so one write_raw() usually carries many messages' frames.
+asio::awaitable<void> worker_pool::drain_publish_jobs(std::shared_ptr<publish_dispatch> d) {
+    constexpr std::size_t kMaxJobsPerPass = 64;
+    if (d->batch.size() < kMaxJobsPerPass) d->batch.resize(kMaxJobsPerPass);
+    std::vector<std::size_t> frames(kMaxJobsPerPass);
+    std::vector<char> ok(kMaxJobsPerPass);
+
+    for (;;) {
+        const std::size_t n = d->jobs.try_dequeue_bulk(d->batch.begin(), kMaxJobsPerPass);
+        if (n == 0) {
+            // Clearing with an RMW (not a plain store) is deliberate: if a worker's exchange(true)
+            // came first, this one reads its value and so synchronizes with it, making that
+            // worker's enqueued job visible to the size_approx() below. If the worker's exchange
+            // comes after, it reads false and posts a new drain itself.
+            d->scheduled.exchange(false, std::memory_order_acq_rel);
+            if (d->jobs.size_approx() == 0) co_return;
+            if (d->scheduled.exchange(true, std::memory_order_acq_rel)) co_return; // a new drain owns it
+            continue;
+        }
+
+        auto& counters = *d->counters;
+        std::string& wire = d->wire;
+        if (wire.capacity() < d->chunk_bytes) wire.reserve(d->chunk_bytes);
+        std::size_t open_from = 0; // first job with frames in `wire` (or still being appended)
+
+        // Marks jobs [from, to) as failed after a failed write, counting each once.
+        auto fail_jobs = [&](std::size_t from, std::size_t to) {
+            for (std::size_t j = from; j < to; ++j) {
+                if (!ok[j]) continue;
+                ok[j] = 0;
+                counters.publish_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        auto flush = [&]() -> asio::awaitable<bool> {
+            if (wire.empty()) co_return true;
+            if (d->conn->is_backpressure_active()) {
+                auto drain_status = co_await d->conn->wait_for_drain(d->backpressure_timeout);
+                if (drain_status.failed()) {
+                    d->log->warn("Output backpressure wait failed: {}", drain_status.error());
+                    wire.clear();
+                    co_return false;
+                }
+            }
+            auto write_status = co_await d->conn->write_raw(
+                std::span<const char>(wire.data(), wire.size()));
+            wire.clear();
+            if (write_status.failed()) {
+                d->log->warn("Failed to write matched publications: {}", write_status.error());
+                co_return false;
+            }
+            co_return true;
+        };
+
+        try {
+            for (std::size_t i = 0; i < n; ++i) {
+                frames[i] = 0;
+                ok[i] = 1;
+                // An empty buffer means every earlier job's frames are already written (or
+                // failed), so a failure from here on can only involve jobs i and later.
+                if (wire.empty()) open_from = i;
+                const auto& job = d->batch[i];
+                bool job_failed = false;
+                for (const auto& rm : job.matches) {
+                    std::span<const char> payload(rm.payload.data(), rm.payload.size());
+                    for (uint64_t sub_id : rm.matched_ids) {
+                        append_pub_frame(wire, job.output_prefix, sub_id, payload);
+                        ++frames[i];
+                        if (wire.size() >= d->chunk_bytes) {
+                            if (!co_await flush()) {
+                                fail_jobs(open_from, i + 1);
+                                open_from = i + 1;
+                                job_failed = true;
+                                break;
+                            }
+                            open_from = i; // jobs before i are now fully written
+                        }
+                    }
+                    if (job_failed) break;
+                }
+            }
+            if (!co_await flush()) fail_jobs(open_from, n);
+        } catch (const std::exception& e) {
+            wire.clear();
+            d->log->error("Publication task failed: {}", e.what());
+            fail_jobs(0, n);
+        }
+        // A rare oversized frame can leave a much larger buffer behind; don't keep it forever.
+        if (wire.capacity() > 2 * d->chunk_bytes) std::string().swap(wire);
+
+        for (std::size_t i = 0; i < n; ++i) {
+            auto job = std::move(d->batch[i]);
+            d->batch[i] = publish_job{};
+            if (ok[i]) counters.published.fetch_add(frames[i], std::memory_order_relaxed);
+            counters.publish_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            counters.publish_inflight_bytes.fetch_sub(job.reserved_bytes, std::memory_order_acq_rel);
+            // Ack only after a successful write - a failed one leaves the message unacked, so
+            // ack_wait triggers real redelivery instead of silent loss.
+            if (ok[i] && job.js_sub && job.js_msg) {
+                auto ack_status = co_await job.js_sub->ack(*job.js_msg);
+                if (ack_status.failed()) {
+                    d->log->warn("Failed to ack JetStream input message (stream_seq={}): {}",
+                                 job.js_msg->stream_sequence, ack_status.error());
+                }
+            }
+        }
+    }
+}
+
 asio::awaitable<bool> worker_pool::wait_for_publications(
     std::chrono::milliseconds timeout) {
     asio::steady_timer timer(co_await asio::this_coro::executor);
@@ -309,7 +448,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
         // yields 0 or 1 entries (its own payload, verbatim - the exact
         // behavior this replaces); a columnar message yields 0..N entries,
         // one per row that matched something. Everything from here on
-        // (stats, malformed/empty/matched branches, the publish coroutine)
+        // (stats, malformed/empty/matched branches, the publish hand-off)
         // is one shared code path for both, differing only in how many
         // entries row_matches holds.
         std::optional<std::vector<row_match>> row_matches;
@@ -341,7 +480,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
         {
             // Synchronous, lock-protected read access to the current live tree. tree_guard's
             // shared_lock must not survive past this block - never held across the
-            // asio::co_spawn'd publish coroutine below (which can suspend on backpressure/drain) -
+            // publish drain (which can suspend on backpressure) -
             // see subscription_manager::tree_read_guard's own doc comment for why.
             // Never empty: subscription_manager always holds an engine (build_matching_engine
             // never returns null), with or without subscriptions.
@@ -522,18 +661,11 @@ void worker_pool::worker_loop(unsigned int worker_id) {
             reserved_bytes = estimated_bytes;
         }
 
-        // Capture what we need for the publish coroutine. counters is a
-        // shared_ptr copy (not a reference to this worker_pool) so the
-        // coroutine - which asio::co_spawn detaches onto m_ioc and which may
-        // still be suspended after this worker_pool is destroyed - keeps its
-        // target alive for as long as it needs it. js_sub is captured the
-        // same way, for the same reason, so the ack after a successful
-        // write can happen from inside this same coroutine - acking on the
-        // I/O thread only after the write that made the message durable
-        // downstream actually succeeded is what keeps ack ordered strictly
-        // after publish, not a separate, potentially-racing step.
+        // Hand the match off to the I/O thread (see submit_publish_job()/drain_publish_jobs()):
+        // the write, the reservation release and - only after a successful write - the
+        // JetStream ack all happen there, so ack stays ordered strictly after publish.
         // Output subject for every matched id is "<prefix>.<id>", written straight into the wire
-        // buffer by the publish coroutine below - nothing is resolved per id here. Every id in
+        // buffer by drain_publish_jobs() - nothing is resolved per id here. Every id in
         // row_matches came out of search() while tree_guard's shared lock was held, so it was a
         // live subscription at match time; a subscription removed after that still gets this one
         // message, the same window the previous per-id output_subject() lookup (a shared lock +
@@ -554,132 +686,11 @@ void worker_pool::worker_loop(unsigned int worker_id) {
             static_cast<uint64_t>(fanout_ns.count()), std::memory_order_relaxed);
         m_fanout_time_count.fetch_add(row_matches->size(), std::memory_order_relaxed);
 
-        auto matches_to_publish = std::move(*row_matches);
-        auto conn = m_conn;
-        auto log = m_log;
-        auto counters = m_publish_counters;
-        auto backpressure_timeout = m_publish_backpressure_timeout;
-        auto chunk_bytes = m_publish_chunk_bytes;
         // reserved_bytes already holds the right value here - set above, either directly (the
         // direct/non-adaptive path) or trued-up from the count-pass's provisional estimate (the
-        // adaptive "kept" path) - see this function's own comment there for why a second
-        // assignment from estimated_bytes here would be wrong on the adaptive path specifically
-        // (estimated_bytes and reserved_bytes are identical by construction in both cases, but
-        // reserved_bytes is the one that actually reflects what was reserved against the atomics).
-        auto js_sub = qm.js_sub;
-        auto js_msg = std::move(qm.js_msg);
-
-        // Post publish work to the ASIO I/O thread
-        asio::co_spawn(m_ioc,
-            [matches_to_publish = std::move(matches_to_publish),
-             output_prefix = std::move(output_prefix),
-             conn = std::move(conn),
-             log,
-             counters,
-             backpressure_timeout,
-             chunk_bytes,
-             reserved_bytes,
-             js_sub = std::move(js_sub),
-             js_msg = std::move(js_msg)]() mutable -> asio::awaitable<void> {
-                bool publish_ok = false;
-                try {
-                    // Flush in bounded-size chunks (config: publish_chunk_bytes,
-                    // default 4MB) rather than building one combined wire
-                    // buffer for every row's frames before a single
-                    // write_raw() - a real bug found 2026-08-29: each matched
-                    // subscription gets its own full copy of the row's
-                    // payload, so a batch (columnar: up to hundreds of rows)
-                    // whose rows collectively match thousands of
-                    // subscriptions (e.g. a wide-range predicate a large
-                    // fraction of subscriptions share) built an unbounded
-                    // buffer - observed at 3GB+ RSS per instance, independent
-                    // of matching engine, under exactly that workload shape.
-                    // Chunking bounds peak memory to O(chunk_bytes) regardless
-                    // of match fan-out while writing everything (no data
-                    // loss) and preserving the existing "ack only after
-                    // every write for this message succeeded" ordering -
-                    // just via several co_await write_raw() calls instead of
-                    // one when a message's fan-out is large.
-                    // Reserved upfront to chunk_bytes - found via `perf` profiling the
-                    // io_context thread specifically under real sustained load (2026-08-30):
-                    // over half its own CPU time was std::string internals
-                    // (_M_append/__memmove/_M_check_length/_S_copy, not socket I/O at all),
-                    // because `wire` grew purely via repeated reallocate-and-copy on every
-                    // append_pub_frame() call, chunk after chunk, for every single publish
-                    // task. std::string::clear() retains capacity, so this reserve pays off
-                    // for every chunk within one task, not just the first.
-                    std::string wire;
-                    wire.reserve(chunk_bytes);
-                    std::size_t chunk_count = 0;
-                    std::size_t total_published = 0;
-                    bool write_failed = false;
-
-                    auto flush_chunk = [&]() -> asio::awaitable<bool> {
-                        if (wire.empty()) co_return true;
-                        if (conn->is_backpressure_active()) {
-                            auto drain_status = co_await conn->wait_for_drain(
-                                backpressure_timeout);
-                            if (drain_status.failed()) {
-                                counters->publish_failures.fetch_add(1, std::memory_order_relaxed);
-                                log->warn("Output backpressure wait failed: {}",
-                                          drain_status.error());
-                                co_return false;
-                            }
-                        }
-                        auto write_status = co_await conn->write_raw(
-                            std::span<const char>(wire.data(), wire.size()));
-                        if (write_status.failed()) {
-                            counters->publish_failures.fetch_add(1, std::memory_order_relaxed);
-                            log->warn("Failed to write matched publications: {}",
-                                      write_status.error());
-                            co_return false;
-                        }
-                        total_published += chunk_count;
-                        wire.clear();
-                        chunk_count = 0;
-                        co_return true;
-                    };
-
-                    for (const auto& rm : matches_to_publish) {
-                        std::span<const char> payload(rm.payload.data(), rm.payload.size());
-                        for (uint64_t sub_id : rm.matched_ids) {
-                            append_pub_frame(wire, output_prefix, sub_id, payload);
-                            ++chunk_count;
-                            if (wire.size() >= chunk_bytes) {
-                                if (!co_await flush_chunk()) { write_failed = true; break; }
-                            }
-                        }
-                        if (write_failed) break;
-                    }
-                    if (!write_failed) {
-                        write_failed = !co_await flush_chunk();
-                    }
-                    if (!write_failed) {
-                        counters->published.fetch_add(total_published, std::memory_order_relaxed);
-                        publish_ok = true;
-                    }
-                } catch (const std::exception& e) {
-                    counters->publish_failures.fetch_add(1, std::memory_order_relaxed);
-                    log->error("Publication task failed: {}", e.what());
-                }
-                counters->publish_inflight.fetch_sub(1, std::memory_order_acq_rel);
-                counters->publish_inflight_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
-
-                // Ack only after a successful write (or a no-op that wasn't
-                // a failure) - a write failure leaves the message unacked,
-                // exactly like the backpressure-drop case above, so
-                // ack_wait triggers real redelivery instead of silent loss.
-                if (js_sub && js_msg && publish_ok) {
-                    auto ack_status = co_await js_sub->ack(*js_msg);
-                    if (ack_status.failed()) {
-                        log->warn("Failed to ack JetStream input message "
-                                  "(stream_seq={}): {}",
-                                  js_msg->stream_sequence, ack_status.error());
-                    }
-                }
-            },
-            asio::detached
-        );
+        // adaptive "kept" path); it is what the drain releases once this job is written.
+        submit_publish_job(publish_job{std::move(*row_matches), std::move(output_prefix),
+                                       reserved_bytes, qm.js_sub, std::move(qm.js_msg)});
 
         qm.payload.clear();
     }

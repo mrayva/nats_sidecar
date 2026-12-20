@@ -10,6 +10,8 @@
 #include <zerialize/protocols/msgpack.hpp>
 #include <atomic>
 #include <chrono>
+#include <string_view>
+#include <thread>
 
 namespace {
 
@@ -1059,4 +1061,296 @@ TEST(worker_pool, adaptive_gate_drop_matched_and_processed_stats_reflect_count_p
         << "matched must reflect the count pass's own exact row count, matching what the real "
            "path would have reported for the same input";
     EXPECT_EQ(stats.publish_tasks_dropped, 1u);
+}
+
+// --- Batched publish hand-off (worker_pool::submit_publish_job / drain_publish_jobs) ---
+
+TEST(worker_pool, messages_matched_before_the_io_thread_runs_share_one_write) {
+    // Workers match every message while the io_context is not being run, so all of them sit in
+    // the hand-off queue when the single scheduled drain starts: their frames must go out in one
+    // write_raw(), with every per-message counter still right.
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.publish_max_inflight = 64;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    subscriptions.subscribe("value > 10", "client-1");
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::atomic<int> write_raw_calls{0};
+    std::string all_wire;
+    conn->on_write_raw = [&](std::span<const char> data) -> asio::awaitable<nats_asio::status> {
+        write_raw_calls.fetch_add(1);
+        all_wire.append(data.data(), data.size());
+        co_return nats_asio::status{};
+    };
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    constexpr int kMessages = 20;
+    for (int i = 0; i < kMessages; ++i) ASSERT_TRUE(pool.enqueue(matching_payload(100 + i)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pool.get_stats().processed < kMessages && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(pool.get_stats().processed, static_cast<uint64_t>(kMessages));
+    EXPECT_EQ(pool.get_stats().publish_inflight, static_cast<std::size_t>(kMessages))
+        << "nothing is released before the I/O thread writes it";
+
+    ASSERT_TRUE(drive_until(
+        ioc, [&] { return pool.get_stats().published >= kMessages; }, std::chrono::seconds(2)));
+    pool.stop();
+
+    auto stats = pool.get_stats();
+    EXPECT_EQ(stats.published, static_cast<uint64_t>(kMessages));
+    EXPECT_EQ(stats.publish_failures, 0u);
+    EXPECT_EQ(stats.publish_inflight, 0u);
+    EXPECT_EQ(stats.publish_inflight_bytes, 0u);
+    EXPECT_EQ(write_raw_calls.load(), 1);
+    for (int i = 0; i < kMessages; ++i) {
+        auto frame = std::string("PUB output.1 ");
+        auto body = matching_payload(100 + i);
+        frame += std::to_string(body.size()) + "\r\n" + std::string(body.begin(), body.end()) + "\r\n";
+        EXPECT_NE(all_wire.find(frame), std::string::npos) << "message " << i;
+    }
+}
+
+TEST(worker_pool, a_failed_write_fails_only_the_messages_whose_frames_it_carried) {
+    // publish_chunk_bytes = 1 makes every frame its own write; the second write fails. Only the
+    // second message may count as failed and stay unacked - the first was already written and
+    // the third gets its own, successful write - exactly as when each message had its own
+    // publish coroutine.
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.worker_threads = 1; // one producer keeps hand-off order = enqueue order
+    cfg.publish_chunk_bytes = 1;
+    cfg.publish_max_inflight = 16;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    subscriptions.subscribe("value > 10", "client-1");
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::atomic<int> write_raw_calls{0};
+    conn->on_write_raw = [&](std::span<const char>) -> asio::awaitable<nats_asio::status> {
+        if (write_raw_calls.fetch_add(1) == 1) {
+            co_return nats_asio::status(nats_asio::error_code::connection_closed);
+        }
+        co_return nats_asio::status{};
+    };
+    auto js_sub = std::make_shared<sidecar_test::fake_js_subscription>();
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    for (uint64_t seq = 1; seq <= 3; ++seq) {
+        const int v = 40 + static_cast<int>(seq);
+        ASSERT_TRUE(pool.enqueue(matching_payload(v), js_message_with(seq, matching_payload(v)), js_sub));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pool.get_stats().processed < 3 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(drive_until(
+        ioc, [&] { return pool.get_stats().publish_inflight == 0 && js_sub->acked_stream_seqs.size() >= 2; },
+        std::chrono::seconds(2)));
+    pool.stop();
+
+    auto stats = pool.get_stats();
+    EXPECT_EQ(write_raw_calls.load(), 3);
+    EXPECT_EQ(stats.published, 2u);
+    EXPECT_EQ(stats.publish_failures, 1u);
+    EXPECT_EQ(stats.publish_inflight_bytes, 0u);
+    EXPECT_EQ(js_sub->acked_stream_seqs, (std::vector<uint64_t>{1, 3}));
+}
+
+TEST(worker_pool, a_failure_in_a_later_chunk_fails_the_whole_message_and_the_next_one_shares_nothing) {
+    // A 20-way fan-out message spans several chunks; its last chunk's write fails, and that
+    // chunk also carries the start of nothing else. The fan-out message must count as one
+    // failure with none of its frames counted as published and no ack; the next message, written
+    // afterwards, publishes and acks normally.
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.worker_threads = 1;
+    cfg.publish_chunk_bytes = 100;
+    cfg.publish_max_inflight = 16;
+    cfg.input_queue_max_bytes = 1 << 20;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    constexpr int kNumSubs = 20;
+    for (int i = 0; i < kNumSubs; ++i) {
+        subscriptions.subscribe("value > " + std::to_string(i * 1000), "client-" + std::to_string(i));
+    }
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::vector<std::string> writes;
+    bool failed_once = false;
+    conn->on_write_raw = [&](std::span<const char> data) -> asio::awaitable<nats_asio::status> {
+        std::string w(data.data(), data.size());
+        writes.push_back(w);
+        // The fan-out message's frames are the only ones for output.20.
+        if (!failed_once && w.find("PUB output.20 ") != std::string::npos) {
+            failed_once = true;
+            co_return nats_asio::status(nats_asio::error_code::connection_closed);
+        }
+        co_return nats_asio::status{};
+    };
+    auto js_sub = std::make_shared<sidecar_test::fake_js_subscription>();
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    ASSERT_TRUE(pool.enqueue(matching_payload(1000000), js_message_with(1, matching_payload(1000000)), js_sub));
+    ASSERT_TRUE(pool.enqueue(matching_payload(5), js_message_with(2, matching_payload(5)), js_sub));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pool.get_stats().processed < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(drive_until(
+        ioc, [&] { return pool.get_stats().publish_inflight == 0 && !js_sub->acked_stream_seqs.empty(); },
+        std::chrono::seconds(2)));
+    pool.stop();
+
+    auto stats = pool.get_stats();
+    EXPECT_TRUE(failed_once);
+    EXPECT_GT(writes.size(), 2u);
+    EXPECT_EQ(stats.publish_failures, 1u);
+    EXPECT_EQ(stats.published, 1u) << "only the second message's single frame";
+    EXPECT_EQ(stats.publish_inflight_bytes, 0u);
+    EXPECT_EQ(js_sub->acked_stream_seqs, (std::vector<uint64_t>{2}));
+}
+
+TEST(worker_pool, hand_off_loses_nothing_while_workers_and_the_io_thread_race) {
+    // Four workers hand off while this thread runs the io_context, so the drain repeatedly
+    // empties the queue and clears its scheduled flag while workers are enqueueing - the window
+    // a lost wake-up would sit in. Every message must still be written exactly once.
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.worker_threads = 4;
+    cfg.publish_max_inflight = 1 << 20;
+    cfg.input_queue_max_messages = 1 << 20;
+    cfg.input_queue_max_bytes = 1 << 26;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    subscriptions.subscribe("value > 10", "client-1");
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::size_t frames_written = 0;
+    conn->on_write_raw = [&](std::span<const char> data) -> asio::awaitable<nats_asio::status> {
+        std::string_view w(data.data(), data.size());
+        for (auto p = w.find("PUB "); p != std::string_view::npos; p = w.find("PUB ", p + 4)) ++frames_written;
+        co_return nats_asio::status{};
+    };
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    constexpr int kMessages = 20000;
+    std::thread producer([&] {
+        for (int i = 0; i < kMessages; ++i) {
+            while (!pool.enqueue(matching_payload(11 + (i % 1000)))) std::this_thread::yield();
+            if (i % 97 == 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    });
+    const bool done = drive_until(
+        ioc, [&] { return pool.get_stats().published >= kMessages; }, std::chrono::seconds(20));
+    producer.join();
+    ASSERT_TRUE(done) << "published " << pool.get_stats().published;
+    pool.stop();
+    ioc.restart();
+    ioc.run_for(std::chrono::milliseconds(20));
+
+    auto stats = pool.get_stats();
+    EXPECT_EQ(stats.published, static_cast<uint64_t>(kMessages));
+    EXPECT_EQ(frames_written, static_cast<std::size_t>(kMessages));
+    EXPECT_EQ(stats.publish_inflight, 0u);
+    EXPECT_EQ(stats.publish_inflight_bytes, 0u);
+}
+
+TEST(worker_pool, a_failed_write_also_fails_earlier_messages_buffered_in_it) {
+    // A one-frame message is buffered, then a fan-out message fills the chunk and triggers the
+    // write - which fails. That write carried the first message's frame too, so both messages
+    // must count as failed and stay unacked.
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.worker_threads = 1;
+    cfg.publish_chunk_bytes = 100;
+    cfg.publish_max_inflight = 16;
+    cfg.input_queue_max_bytes = 1 << 20;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    constexpr int kNumSubs = 20;
+    for (int i = 0; i < kNumSubs; ++i) {
+        subscriptions.subscribe("value > " + std::to_string(i * 1000), "client-" + std::to_string(i));
+    }
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::atomic<int> write_raw_calls{0};
+    conn->on_write_raw = [&](std::span<const char>) -> asio::awaitable<nats_asio::status> {
+        if (write_raw_calls.fetch_add(1) == 0) {
+            co_return nats_asio::status(nats_asio::error_code::connection_closed);
+        }
+        co_return nats_asio::status{};
+    };
+    auto js_sub = std::make_shared<sidecar_test::fake_js_subscription>();
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    ASSERT_TRUE(pool.enqueue(matching_payload(5), js_message_with(1, matching_payload(5)), js_sub));
+    ASSERT_TRUE(pool.enqueue(matching_payload(1000000), js_message_with(2, matching_payload(1000000)), js_sub));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pool.get_stats().processed < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(drive_until(
+        ioc, [&] { return pool.get_stats().publish_inflight == 0; }, std::chrono::seconds(2)));
+    ioc.restart();
+    ioc.run_for(std::chrono::milliseconds(20));
+    pool.stop();
+
+    auto stats = pool.get_stats();
+    EXPECT_EQ(stats.publish_failures, 2u);
+    EXPECT_EQ(stats.published, 0u);
+    EXPECT_TRUE(js_sub->acked_stream_seqs.empty());
+}
+
+TEST(worker_pool, every_burst_is_fully_published_without_a_later_message_to_flush_it) {
+    // A lost wake-up in the hand-off (a job enqueued just as the drain decides the queue is
+    // empty) heals on the next message, so only the LAST message of a burst would stay stuck.
+    // Many short concurrent bursts, each required to finish before the next starts, give that
+    // window many chances to show up.
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.worker_threads = 4;
+    cfg.publish_max_inflight = 1 << 20;
+    cfg.input_queue_max_messages = 1 << 20;
+    cfg.input_queue_max_bytes = 1 << 26;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    subscriptions.subscribe("value > 10", "client-1");
+
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    conn->on_write_raw = [](std::span<const char>) -> asio::awaitable<nats_asio::status> {
+        co_return nats_asio::status{};
+    };
+
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    pool.start();
+    std::atomic<bool> stop_io{false};
+    std::thread io([&] {
+        auto guard = asio::make_work_guard(ioc);
+        while (!stop_io.load()) ioc.run_for(std::chrono::milliseconds(5));
+    });
+    constexpr int kBursts = 3000, kBurst = 4;
+    int stuck_burst = -1;
+    for (int b = 0; b < kBursts && stuck_burst < 0; ++b) {
+        for (int i = 0; i < kBurst; ++i) ASSERT_TRUE(pool.enqueue(matching_payload(11 + i)));
+        const uint64_t want = static_cast<uint64_t>(b + 1) * kBurst;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (pool.get_stats().published < want) {
+            if (std::chrono::steady_clock::now() > deadline) { stuck_burst = b; break; }
+            std::this_thread::yield();
+        }
+    }
+    stop_io.store(true);
+    io.join();
+    pool.stop();
+    EXPECT_EQ(stuck_burst, -1) << "a burst's last message was never written";
+    EXPECT_EQ(pool.get_stats().publish_inflight, 0u);
 }

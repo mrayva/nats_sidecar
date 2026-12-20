@@ -51,7 +51,7 @@ public:
         std::size_t publish_inflight_bytes = 0;
         // Wall-clock time spent estimating publish size and reserving publish capacity for a
         // matched row (worker_pool.cpp, between search() returning and the publish coroutine
-        // being handed to asio::co_spawn()) - NOT the async publish coroutine itself (frame
+        // being handed to the I/O thread) - NOT the async publish coroutine itself (frame
         // serialization/write/backpressure wait live there, deliberately excluded: mixing real
         // CPU cost with network I/O/backpressure wait time in one average would be the same
         // "obvious metric can lie to you" trap this project's own "true sustained rate"
@@ -121,7 +121,7 @@ public:
 
 private:
     // Published/publish_failures/publish_inflight are touched from inside the
-    // publish coroutine posted onto m_ioc via asio::co_spawn(..., detached).
+    // publish drain posted onto m_ioc via asio::co_spawn(..., detached).
     // That coroutine can outlive any particular worker_pool instance (e.g. if
     // it's still suspended when the pool is destroyed), so it captures a
     // shared_ptr to this block by value rather than references into the pool
@@ -141,6 +141,38 @@ private:
 
     void worker_loop(unsigned int worker_id);
 
+    // One matched message's publish work, handed from a worker to the I/O thread: its frames are
+    // written as "<prefix>.<id>" PUBs, then its reservation is released and (on success) its
+    // JetStream message acked.
+    struct publish_job {
+        std::vector<row_match> matches;
+        std::string output_prefix;
+        std::size_t reserved_bytes = 0;
+        nats_asio::ijs_subscription_sptr js_sub;
+        std::optional<nats_asio::js_message> js_msg;
+    };
+
+    // Worker -> I/O thread hand-off. Workers push jobs onto a lock-free queue and post to the
+    // io_context only when no drain is already scheduled (`scheduled`), so under load they almost
+    // never touch asio's scheduler mutex - profiling (2026-12-20) showed workers blocking ~2,900
+    // times per 30M rows on it under real NATS, one co_spawn per message. One drain coroutine
+    // then packs many messages' frames into each write_raw(). Shared (not a pool member by value)
+    // for the same reason as publish_counters: a scheduled drain can outlive the pool.
+    struct publish_dispatch {
+        moodycamel::ConcurrentQueue<publish_job> jobs;
+        std::atomic<bool> scheduled{false};
+        nats_asio::iconnection_sptr conn;
+        std::shared_ptr<spdlog::logger> log;
+        std::shared_ptr<publish_counters> counters;
+        std::chrono::milliseconds backpressure_timeout{0};
+        std::size_t chunk_bytes = 0;
+        // Touched only by the one active drain (see drain_publish_jobs()), reused across passes.
+        std::vector<publish_job> batch;
+        std::string wire;
+    };
+    static asio::awaitable<void> drain_publish_jobs(std::shared_ptr<publish_dispatch> d);
+    void submit_publish_job(publish_job job);
+
     // The element actually carried through m_queue. js_msg/js_sub are both
     // nullopt/null for plain queue-group-mode payloads (no ack concept,
     // matches today's behavior); both populated for JetStream-consumer-mode
@@ -156,7 +188,7 @@ private:
     bool enqueue_impl(queued_message qm);
 
     // Posts an ack()/term() call for a JetStream message onto m_ioc,
-    // detached - same pattern as the existing publish coroutine below,
+    // detached - same pattern as the publish drain,
     // since ack()/term() are themselves coroutines that need m_conn's I/O
     // thread, but worker_loop runs on a plain std::thread. Captures m_log
     // and the given js_sub by value (not `this`), so the posted coroutine
@@ -180,7 +212,7 @@ private:
     // True-up an already-reserved publish_inflight_bytes amount from a provisional (count-pass)
     // estimate to the real one, via a single signed delta - NOT a second independent
     // reservation: publish_inflight's own task-slot reservation happens exactly once per message
-    // regardless of path, and the eventual publish coroutine releases exactly one reservation's
+    // regardless of path, and the publish drain releases exactly one reservation's
     // worth of bytes at completion via its own captured `reserved_bytes` - a second
     // try_reserve_publish_capacity() call here would double-reserve and leak on release.
     // Returns false (leaving the reservation unchanged) if growing it would exceed the byte cap.
@@ -240,6 +272,7 @@ private:
     std::atomic<std::size_t> m_queued_messages{0};
     std::atomic<std::size_t> m_queued_bytes{0};
     std::shared_ptr<publish_counters> m_publish_counters = std::make_shared<publish_counters>();
+    std::shared_ptr<publish_dispatch> m_publish_dispatch = std::make_shared<publish_dispatch>();
 
     // Aggregate stats (relaxed atomics)
     std::atomic<uint64_t> m_processed{0};
