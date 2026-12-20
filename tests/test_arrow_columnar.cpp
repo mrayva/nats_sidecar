@@ -561,7 +561,7 @@ TEST(arrow_columnar_rows, date32_column_throws) {
 
 // --- Full pipeline: deserialize_and_match_columnar with format=arrow ---
 
-// populate_event_planned() (the columnar fast path, walking ArrowColumnarRows::cells() by
+// populate_event_planned() (the columnar fast path, reading ArrowColumnarRows cells by
 // position) must push exactly what populate_event() (by-name lookup) pushes: columns in another
 // order than the schema, an unknown column, nulls, a decimal rescaled to the attribute's scale,
 // and a repeated column name, which carries the FIRST such column's value as operator[] does.
@@ -611,6 +611,83 @@ TEST(event_bridge_arrow, planned_population_matches_populate_event) {
     EXPECT_EQ(by_name[0], (std::vector<std::string>{
         "float price=1.5", "decimal amount=1234500:0:0:0:", "string symbol=AAPL", "int qty=10",
         "float price=1.5"}));
+}
+
+namespace {
+
+template <typename Builder, typename T>
+std::shared_ptr<arrow::Array> typed_array(const std::vector<std::optional<T>>& values) {
+    Builder builder;
+    for (auto& v : values) {
+        if (v) EXPECT_TRUE(builder.Append(*v).ok());
+        else EXPECT_TRUE(builder.AppendNull().ok());
+    }
+    std::shared_ptr<arrow::Array> arr;
+    EXPECT_TRUE(builder.Finish(&arr).ok());
+    return arr;
+}
+
+} // namespace
+
+// Every supported Arrow column type read as every scalar attribute type: the planned path (which
+// reads most cells straight from the Arrow buffers, see plan_arrow_read()) must push exactly what
+// populate_event() pushes - values, NaN and null as undefined, integers widened for a float
+// attribute, mismatched types as undefined, uint64 overflow, decimals as text.
+TEST(event_bridge_arrow, planned_direct_reads_match_populate_event_for_every_type_pair) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<std::pair<std::string, std::shared_ptr<arrow::Array>>> columns = {
+        {"int16", typed_array<arrow::Int16Builder, int16_t>({-7, std::nullopt, 32767})},
+        {"int32", typed_array<arrow::Int32Builder, int32_t>({-2147483647 - 1, 0, std::nullopt})},
+        {"int64", int64_array({std::numeric_limits<int64_t>::min(), std::nullopt, 42})},
+        {"uint8", uint8_array({255, std::nullopt, 0})},
+        {"uint16", uint16_array({65535, 1, std::nullopt})},
+        {"uint32", uint32_array({4294967295u, std::nullopt, 3})},
+        {"uint64", uint64_array({std::numeric_limits<uint64_t>::max(), 5, std::nullopt})},
+        {"float32", typed_array<arrow::FloatBuilder, float>({1.25f, std::nullopt, static_cast<float>(nan)})},
+        {"float64", double_array({-0.5, nan, std::nullopt})},
+        {"float16", half_float_array({0.5, std::nullopt, 2.0})},
+        {"bool", bool_array({true, std::nullopt, false})},
+        {"string", string_array({std::string("caf\xc3\xa9"), std::nullopt, std::string("")})},
+        {"binary", binary_array({std::string("ab"), std::string(""), std::nullopt})},
+        {"decimal", decimal128_array({std::string("123.45"), std::nullopt, std::string("-0.01")}, 10, 2)},
+    };
+    const std::vector<sidecar::attribute_type> types = {
+        sidecar::attribute_type::integer, sidecar::attribute_type::float_val,
+        sidecar::attribute_type::string, sidecar::attribute_type::boolean,
+        sidecar::attribute_type::decimal,
+    };
+    auto log = make_log();
+    std::size_t direct = 0;
+    for (const auto& [col_name, array] : columns) {
+        for (auto type : types) {
+            std::vector<sidecar::attribute_def> defs = {{"x", type, 4}};
+            sidecar::attribute_schema schema(defs);
+            auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, defs);
+            auto stream = build_arrow_ipc_stream({"x"}, {array});
+            const std::string label = col_name + " as type " + std::to_string(static_cast<int>(type));
+
+            std::vector<std::vector<std::string>> by_name, planned;
+            sidecar::ArrowColumnarRows rows_a(as_span(stream));
+            for (auto&& row : rows_a) {
+                sidecar_test::recording_event_sink sink;
+                EXPECT_TRUE(sidecar::populate_event(sink, schema, row, log));
+                by_name.push_back(sink.calls);
+            }
+            sidecar::ArrowColumnarRows rows_b(as_span(stream));
+            const auto plan = sidecar::plan_columns(schema, *engine, rows_b);
+            ASSERT_TRUE(plan[0].has_value()) << label;
+            if (plan[0]->arrow.kind != sidecar::arrow_read::generic) ++direct;
+            for (auto&& row : rows_b) {
+                sidecar_test::recording_event_sink sink;
+                EXPECT_TRUE(sidecar::populate_event_planned(sink, plan, row, log));
+                planned.push_back(sink.calls);
+            }
+            ASSERT_EQ(by_name.size(), 3u) << label;
+            EXPECT_EQ(planned, by_name) << label;
+        }
+    }
+    // Most pairs really took the direct path (not everything falling back to populate_value()).
+    EXPECT_GE(direct, 40u);
 }
 
 TEST(event_bridge_arrow, arrow_input_msgpack_output_matches_and_decodes) {

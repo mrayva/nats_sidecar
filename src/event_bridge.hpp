@@ -6,6 +6,8 @@
 #include "matching_engine.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <type_traits>
 #include <limits>
 #include <zerialize/zerialize.hpp>
 #include <zerialize/protocols/msgpack.hpp>
@@ -231,6 +233,29 @@ bool populate_event(
 // zerialize::ColumnarRows and ArrowColumnarRows fix them at construction), so the per-cell
 // schema hash lookup and the reader's by-name column search populate_event() does are the same
 // answer every row. Indexed by column position; nullopt for a column the schema doesn't know.
+// How populate_event_planned() reads one ArrowColumnarRows column: decided once per batch from
+// the column's Arrow type and the attribute's schema type, so each cell is one switch and a raw
+// buffer load instead of an ArrowCellView (type lookup through Arrow's object graph) and its
+// out-of-line isNull()/isX()/asX() calls. Reproduces populate_value() exactly for the cases it
+// handles; anything else (decimals, uint64's overflow throw, float16, a decimal read as a string,
+// list attributes, an unusual null layout) stays `generic` and goes through populate_value().
+enum class arrow_read : std::uint8_t {
+    generic,    // populate_value() on an ArrowCellView, as before
+    undefined,  // the column's type never satisfies the attribute's: every cell is undefined
+    i16, i32, i64, u8, u16, u32,  // integer column -> integer attribute (or float, as_float)
+    f32, f64,   // float column -> float attribute (NaN is undefined)
+    str,        // STRING/BINARY column -> string attribute
+    boolean,    // BOOL column -> boolean attribute
+};
+struct arrow_column_read {
+    arrow_read kind = arrow_read::generic;
+    bool as_float = false;                   // integer column feeding a float attribute
+    const std::uint8_t* validity = nullptr;  // null bitmap; nullptr = no nulls
+    std::int64_t offset = 0;                 // array offset, for validity and the value buffer
+    const std::uint8_t* values = nullptr;    // value buffer / BOOL bitmap / string offsets
+    const char* data = nullptr;              // string bytes
+};
+
 struct planned_column {
     attribute_type type;
     std::optional<std::int32_t> decimal_scale;
@@ -239,8 +264,130 @@ struct planned_column {
     // The column whose value this one carries. Normally itself; for a repeated column name, the
     // first column with that name - what reader[name] (and so populate_event()) returns.
     std::size_t source;
+    // ArrowColumnarRows only (plan_arrow_read()); `generic` for every other reader.
+    arrow_column_read arrow;
 };
 using column_plan = std::vector<std::optional<planned_column>>;
+
+inline arrow_column_read plan_arrow_read(attribute_type type, const arrow::Array& array) {
+    arrow_column_read r;
+    // Arrow's IsNull() without a bitmap is "null_count == length" - keep that rare layout (and
+    // anything else unexpected) on the generic path rather than re-deriving it here.
+    if (!array.null_bitmap_data() && array.null_count() != 0) return r;
+    const auto& d = *array.data();
+    if (d.buffers.size() < 2 || !d.buffers[1]) return r;
+    const auto id = array.type_id();
+    const bool is_string_col = id == arrow::Type::STRING || id == arrow::Type::BINARY;
+    if (is_string_col && (d.buffers.size() < 3)) return r;
+
+    arrow_read int_kind = arrow_read::generic;
+    switch (id) {
+        case arrow::Type::INT16:  int_kind = arrow_read::i16; break;
+        case arrow::Type::INT32:  int_kind = arrow_read::i32; break;
+        case arrow::Type::INT64:  int_kind = arrow_read::i64; break;
+        case arrow::Type::UINT8:  int_kind = arrow_read::u8;  break;
+        case arrow::Type::UINT16: int_kind = arrow_read::u16; break;
+        case arrow::Type::UINT32: int_kind = arrow_read::u32; break;
+        default: break;
+    }
+    const bool is_uint64 = id == arrow::Type::UINT64;
+    const bool is_decimal = id == arrow::Type::DECIMAL32 || id == arrow::Type::DECIMAL64
+        || id == arrow::Type::DECIMAL128 || id == arrow::Type::DECIMAL256;
+
+    switch (type) {
+        case attribute_type::integer:
+            if (int_kind != arrow_read::generic) r.kind = int_kind;
+            else if (is_uint64) return r;                    // may throw on overflow: generic
+            else r.kind = arrow_read::undefined;
+            break;
+        case attribute_type::float_val:
+            if (id == arrow::Type::FLOAT) r.kind = arrow_read::f32;
+            else if (id == arrow::Type::DOUBLE) r.kind = arrow_read::f64;
+            else if (int_kind != arrow_read::generic) { r.kind = int_kind; r.as_float = true; }
+            else if (is_uint64 || id == arrow::Type::HALF_FLOAT) return r;
+            else r.kind = arrow_read::undefined;
+            break;
+        case attribute_type::string:
+            if (is_string_col) r.kind = arrow_read::str;
+            else if (is_decimal) return r;                   // formatted as text: generic
+            else r.kind = arrow_read::undefined;
+            break;
+        case attribute_type::boolean:
+            r.kind = id == arrow::Type::BOOL ? arrow_read::boolean : arrow_read::undefined;
+            break;
+        default:
+            return r;                                        // decimal, lists: generic
+    }
+    r.validity = array.null_bitmap_data();
+    r.offset = array.offset();
+    r.values = d.buffers[1]->data();
+    if (r.kind == arrow_read::str) r.data = d.buffers[2] ? reinterpret_cast<const char*>(d.buffers[2]->data()) : nullptr;
+    return r;
+}
+
+// populate_value() for one cell of a column planned by plan_arrow_read() (kind != generic).
+inline void populate_arrow_cell(
+    event_sink& builder,
+    const planned_column& column,
+    std::string_view key_sv,
+    std::int64_t row,
+    const std::shared_ptr<spdlog::logger>& log)
+{
+    const arrow_column_read& a = column.arrow;
+    const std::optional<std::size_t> slot = column.slot;
+    try {
+        const std::int64_t i = a.offset + row;
+        if (a.kind == arrow_read::undefined ||
+            (a.validity && !arrow::bit_util::GetBit(a.validity, i))) {
+            builder.with_undefined(key_sv);
+            return;
+        }
+        auto put_float = [&](double v) {
+            if (slot) builder.with_float_at(*slot, key_sv, v); else builder.with_float(key_sv, v);
+        };
+        auto put_number = [&](std::int64_t v) {
+            if (a.as_float) put_float(static_cast<double>(v));
+            else if (slot) builder.with_integer_at(*slot, key_sv, v);
+            else builder.with_integer(key_sv, v);
+        };
+        auto put_real = [&](double v) {
+            if (std::isnan(v)) builder.with_undefined(key_sv); else put_float(v);
+        };
+        auto load = [&](auto tag) {
+            using T = decltype(tag);
+            T v;
+            std::memcpy(&v, a.values + i * static_cast<std::int64_t>(sizeof(T)), sizeof(T));
+            return v;
+        };
+        switch (a.kind) {
+            case arrow_read::i16: put_number(load(std::int16_t{})); break;
+            case arrow_read::i32: put_number(load(std::int32_t{})); break;
+            case arrow_read::i64: put_number(load(std::int64_t{})); break;
+            case arrow_read::u8:  put_number(load(std::uint8_t{})); break;
+            case arrow_read::u16: put_number(load(std::uint16_t{})); break;
+            case arrow_read::u32: put_number(load(std::uint32_t{})); break;
+            case arrow_read::f32: put_real(load(float{})); break;
+            case arrow_read::f64: put_real(load(double{})); break;
+            case arrow_read::str: {
+                const auto* off = reinterpret_cast<const std::int32_t*>(a.values) + i;
+                std::string_view v(a.data + off[0], static_cast<std::size_t>(off[1] - off[0]));
+                if (slot) builder.with_string_at(*slot, key_sv, v); else builder.with_string(key_sv, v);
+                break;
+            }
+            case arrow_read::boolean: {
+                const bool v = arrow::bit_util::GetBit(a.values, i);
+                if (slot) builder.with_boolean_at(*slot, key_sv, v); else builder.with_boolean(key_sv, v);
+                break;
+            }
+            case arrow_read::generic:
+            case arrow_read::undefined:
+                break;
+        }
+    } catch (const std::exception& e) {
+        if (log) log->debug("event_bridge: failed to extract field '{}': {}", key_sv, e.what());
+        try { builder.with_undefined(key_sv); } catch (...) {}
+    }
+}
 
 template <typename Rows>
 column_plan plan_columns(const attribute_schema& schema, const matching_engine& tree,
@@ -256,7 +403,10 @@ column_plan plan_columns(const attribute_schema& schema, const matching_engine& 
         }
         auto scale = *type == attribute_type::decimal ? schema.decimalScaleFor(keys[i])
                                                       : std::nullopt;
-        plan[i] = planned_column{*type, scale, tree.attribute_slot(keys[i]), source};
+        plan[i] = planned_column{*type, scale, tree.attribute_slot(keys[i]), source, {}};
+        if constexpr (std::is_same_v<Rows, ArrowColumnarRows>) {
+            if (source == i) plan[i]->arrow = plan_arrow_read(*type, *rows.column_array(i));
+        }
     }
     return plan;
 }
@@ -274,8 +424,8 @@ auto schema_columnar_rows(const Reader& reader, const attribute_schema& schema) 
 // populate_event() for one row of a columnar batch, using a plan_columns() plan built from the
 // same batch: reads the planned columns by position (zerialize's ColumnarRows::column(), so
 // columns outside the schema aren't touched at all) or walks the row's cells in column order
-// (ArrowColumnarRows::cells()) instead of looking every column up by name. Pushes exactly what
-// populate_event() would, in the same order.
+// (ArrowColumnarRows, reading each cell through its plan_arrow_read() plan) instead of looking
+// every column up by name. Pushes exactly what populate_event() would, in the same order.
 template <typename Row>
 bool populate_event_planned(
     event_sink& builder,
@@ -299,22 +449,23 @@ bool populate_event_planned(
                            row.column(column->source), log, column->slot);
         }
     } else {
-        std::size_t i = 0;
-        for (auto&& entry : row.cells()) {                                // ArrowColumnarRows
+        const std::int64_t r = row.current_row();                        // ArrowColumnarRows
+        for (std::size_t i = 0; i < plan.size(); ++i) {
             const auto& column = plan[i];
-            if (column) {
-                if (column->source == i) {
-                    populate_value(builder, column->type, column->decimal_scale, entry.key,
-                                   entry.value, log, column->slot);
-                } else {
-                    // A repeated column name: carry the first such column's value, as
-                    // reader[name] does. Rare enough to look up by name.
-                    auto value = row[entry.key];
-                    populate_value(builder, column->type, column->decimal_scale, entry.key,
-                                   value, log, column->slot);
-                }
+            if (!column) continue;
+            const std::string_view key = row.key_at(i);
+            if (column->source != i) {
+                // A repeated column name: carry the first such column's value, as
+                // reader[name] does. Rare enough to look up by name.
+                auto value = row[key];
+                populate_value(builder, column->type, column->decimal_scale, key,
+                               value, log, column->slot);
+            } else if (column->arrow.kind != arrow_read::generic) {
+                populate_arrow_cell(builder, *column, key, r, log);
+            } else {
+                populate_value(builder, column->type, column->decimal_scale, key,
+                               row.cell_at(i), log, column->slot);
             }
-            ++i;
         }
     }
     return true;
