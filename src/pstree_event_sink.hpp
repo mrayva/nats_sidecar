@@ -5,11 +5,12 @@
 // assign() instead of one virtual with_*_at() call per cell. Reached via event_sink::as_pstree().
 
 #include "matching_engine.hpp"
-#include <pstree/predicate.hpp>
+#include <pstree/pst_dynamic.hpp>
 #include <cstddef>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #if defined(__GNUC__)
 #define SIDECAR_ALWAYS_INLINE [[gnu::always_inline]] inline
@@ -29,7 +30,11 @@ public:
     // (PSTDynamic::attributeIndex()), built once by pstree_matching_engine and outliving every
     // sink it makes. Values go into a pstree::IndexedEvent, so neither this sink nor
     // PSTDynamic copies or hashes an attribute name per value - both used to, once each.
-    explicit pstree_event_sink(const small_attr_map<std::size_t>& slots) : m_slots(slots) {}
+    // `string_ids`: by slot, the string attribute's pstree::StringInternTable (nullptr for any
+    // other type), likewise built once by the engine - see assign_string().
+    pstree_event_sink(const small_attr_map<std::size_t>& slots,
+                      const std::vector<const pstree::StringInternTable*>& string_ids)
+        : m_slots(slots), m_string_ids(string_ids) {}
 
     void with_boolean(std::string_view name, bool value) override {
         push(name, pstree::Value(value));
@@ -41,7 +46,7 @@ public:
         push(name, pstree::Value(value));
     }
     void with_string(std::string_view name, std::string_view value) override {
-        push(name, pstree::Value(std::string(value)));
+        if (const std::size_t* slot = m_slots.find(name)) assign_string(*slot, value);
     }
     void with_decimal(std::string_view name, const pstree::Int256& value) override {
         push(name, pstree::Value(value));
@@ -49,9 +54,9 @@ public:
     // By slot (pstree_matching_engine::attribute_slot()): no name lookup at all.
     // Rows of one batch fill the same slots with the same types in the same order, so the
     // event keeps its pairs between rows (reset() only forgets them) and each value is assigned
-    // into the pair already there - a string reuses its buffer. Building every pair afresh
-    // (a temporary Value moved in, then destroyed again by clear()) showed up on its own in
-    // the match path's profile.
+    // into the pair already there (a string attribute's as its id - see assign_string()).
+    // Building every pair afresh (a temporary Value moved in, then destroyed again by clear())
+    // showed up on its own in the match path's profile.
     void with_boolean_at(std::size_t slot, std::string_view, bool value) override {
         assign<bool>(slot, value);
     }
@@ -62,7 +67,7 @@ public:
         assign<double>(slot, value);
     }
     void with_string_at(std::size_t slot, std::string_view, std::string_view value) override {
-        assign<std::string>(slot, value);
+        assign_string(slot, value);
     }
     void with_decimal_at(std::size_t slot, std::string_view, const pstree::Int256& value) override {
         assign<pstree::Int256>(slot, value);
@@ -104,6 +109,19 @@ public:
         }
     }
 
+    // A string attribute's value, as PSTDynamic's id for it (StringInternTable::idForEvent())
+    // rather than a copy of the string: PSTDynamic would only look the id up from the copy, and
+    // copying each string into the event was ~9% of a string-heavy batch's worker time. The id
+    // is good until the next subscription insert or delete - the sink is filled and searched
+    // under one tree_read_guard (subscription_manager), so none can come between.
+    SIDECAR_ALWAYS_INLINE void assign_string(std::size_t slot, std::string_view value) {
+        if (const pstree::StringInternTable* ids = m_string_ids[slot]) {
+            assign<std::int64_t>(slot, ids->idForEvent(value));
+        } else {
+            assign<std::string>(slot, value);
+        }
+    }
+
 private:
     // The next pair to fill: one kept from an earlier row, or a new one.
     SIDECAR_ALWAYS_INLINE pstree::IndexedEventPair& next_pair(std::size_t slot) {
@@ -123,6 +141,7 @@ private:
     }
 
     const small_attr_map<std::size_t>& m_slots;
+    const std::vector<const pstree::StringInternTable*>& m_string_ids;
     pstree::IndexedEvent m_event;
     std::size_t m_used = 0; // pairs of m_event populated since the last reset()
 };

@@ -69,6 +69,15 @@ struct attribute_schema {
 // matters only for attribute_type::decimal. `slot` is the engine's attribute_slot(key_sv) when
 // the caller resolved it (the column plan); scalar values then go through the sink's
 // with_*_at() calls instead of the by-name ones.
+// The put_*() lambdas below are always inlined: left to GCC, they were sometimes emitted out of
+// line, with a call per value on the msgpack fill path, whenever unrelated code in the same
+// translation unit grew (measured: -1.5% msgpack throughput from a change elsewhere in the sink).
+#if defined(__GNUC__)
+#define SIDECAR_LAMBDA_INLINE __attribute__((always_inline))
+#else
+#define SIDECAR_LAMBDA_INLINE
+#endif
+
 template <typename Value>
 void populate_value(
     event_sink& builder,
@@ -79,19 +88,19 @@ void populate_value(
     const std::shared_ptr<spdlog::logger>& log,
     std::optional<std::size_t> slot = std::nullopt)
 {
-    auto put_bool = [&](bool v) {
+    auto put_bool = [&](bool v) SIDECAR_LAMBDA_INLINE {
         if (slot) builder.with_boolean_at(*slot, key_sv, v); else builder.with_boolean(key_sv, v);
     };
-    auto put_int = [&](int64_t v) {
+    auto put_int = [&](int64_t v) SIDECAR_LAMBDA_INLINE {
         if (slot) builder.with_integer_at(*slot, key_sv, v); else builder.with_integer(key_sv, v);
     };
-    auto put_float = [&](double v) {
+    auto put_float = [&](double v) SIDECAR_LAMBDA_INLINE {
         if (slot) builder.with_float_at(*slot, key_sv, v); else builder.with_float(key_sv, v);
     };
-    auto put_string = [&](std::string_view v) {
+    auto put_string = [&](std::string_view v) SIDECAR_LAMBDA_INLINE {
         if (slot) builder.with_string_at(*slot, key_sv, v); else builder.with_string(key_sv, v);
     };
-    auto put_decimal = [&](const pstree::Int256& v) {
+    auto put_decimal = [&](const pstree::Int256& v) SIDECAR_LAMBDA_INLINE {
         if (slot) builder.with_decimal_at(*slot, key_sv, v); else builder.with_decimal(key_sv, v);
     };
     try {
@@ -413,7 +422,7 @@ inline void populate_arrow_cell_pstree(
         void undefined() {}
         void integer(std::int64_t v) { s.assign<std::int64_t>(slot, v); }
         void real(double v) { s.assign<double>(slot, v); }
-        void string(std::string_view v) { s.assign<std::string>(slot, v); }
+        void string(std::string_view v) { s.assign_string(slot, v); }
         void boolean(bool v) { s.assign<bool>(slot, v); }
     } out{sink, *column.slot};
     try {

@@ -560,6 +560,19 @@ small_attr_map<std::size_t> make_pstree_slots(const pstree::PSTDynamic& pstd,
     return slots;
 }
 
+// By slot: the attribute's string intern table, or nullptr if it isn't a string attribute.
+std::vector<const pstree::StringInternTable*> make_pstree_string_ids(
+    const pstree::PSTDynamic& pstd, const std::vector<attribute_def>& attributes) {
+    std::vector<const pstree::StringInternTable*> ids;
+    for (const auto& attr : attributes) {
+        if (auto slot = pstd.attributeIndex(attr.name)) {
+            if (ids.size() <= *slot) ids.resize(*slot + 1, nullptr);
+            ids[*slot] = pstd.stringInternTable(*slot);
+        }
+    }
+    return ids;
+}
+
 class pstree_matching_engine : public matching_engine {
 public:
     explicit pstree_matching_engine(std::vector<attribute_def> attributes)
@@ -567,6 +580,7 @@ public:
           m_parsing_tree(build_betree_for_pstree_parsing(attributes, m_unused_indices)),
           m_pstd(build_pstree_schema(attributes)),
           m_slots(make_pstree_slots(m_pstd, attributes)),
+          m_string_ids(make_pstree_string_ids(m_pstd, attributes)),
           m_decimalScales(make_decimal_scales(attributes)) {}
 
     // Frees every `betree_sub*` insert() ever parsed against m_parsing_tree - see insert()'s
@@ -699,7 +713,7 @@ public:
     }
 
     std::unique_ptr<event_sink> make_event() const override {
-        return std::make_unique<pstree_event_sink>(m_slots);
+        return std::make_unique<pstree_event_sink>(m_slots, m_string_ids);
     }
 
     std::vector<uint64_t> search(event_sink& event) const override {
@@ -900,6 +914,9 @@ private:
     // Attribute name -> position in m_pstd's schema, for pstree_event_sink (see its comment).
     // Declared after m_pstd, which it is built from.
     small_attr_map<std::size_t> m_slots;
+    // By slot, for pstree_event_sink: each string attribute's intern table (PSTDynamic keeps it
+    // for its whole lifetime). Declared after m_pstd, which it is built from.
+    std::vector<const pstree::StringInternTable*> m_string_ids;
     // Built once from the constructor's own `attributes` (make_decimal_scales) - insert()'s own
     // ast_to_pstree_dnf() call needs this to promote a be-tree-parsed literal into the target
     // attribute's canonical-scale pstree::Int256, see pstree_dialect.hpp's own doc comment.

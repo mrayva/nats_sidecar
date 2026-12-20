@@ -1,4 +1,5 @@
 #include "matching_engine.hpp"
+#include "pstree_event_sink.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <functional>
@@ -1002,3 +1003,51 @@ TEST(matching_engine, pstree_remove_unknown_id_throws_matching_engine_error) {
 // READS for exactly this reason. The real concurrency test for remove() belongs one layer up,
 // where the actual locking lives - see test_subscription_manager.cpp's own
 // pstree_remove_lease_concurrent_with_search_does_not_race.
+
+// pstree's sink stores a string attribute as the engine's interned id for it
+// (StringInternTable::idForEvent), never as a copy of the string - by name, by slot, and for a
+// string no subscription references (an id below 0). Matching must be exactly as for the string:
+// equality, inequality and set membership, against referenced and unreferenced values.
+TEST(matching_engine_pstree, string_attributes_are_stored_as_interned_ids) {
+    std::vector<sidecar::attribute_def> attrs = {
+        {"symbol", sidecar::attribute_type::string, std::nullopt},
+        {"venue", sidecar::attribute_type::string, std::nullopt},
+        {"qty", sidecar::attribute_type::integer, std::nullopt},
+    };
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, attrs);
+    engine->insert(1, "symbol = \"AAPL\"");
+    engine->insert(2, "symbol <> \"AAPL\"");
+    engine->insert(3, "symbol in (\"MSFT\", \"GOOG\") and venue = \"XNAS\"");
+    engine->insert(4, "venue not in (\"XNYS\")");
+    engine->insert(5, "qty > 10 and symbol = \"MSFT\"");
+
+    const auto symbol_slot = engine->attribute_slot("symbol");
+    const auto venue_slot = engine->attribute_slot("venue");
+    ASSERT_TRUE(symbol_slot.has_value() && venue_slot.has_value());
+    auto run = [&](const std::string& symbol, const std::string& venue, std::int64_t qty) {
+        auto sink = engine->make_event();
+        sink->with_string("symbol", symbol);                       // by name
+        sink->with_string_at(*venue_slot, "venue", venue);         // by slot
+        sink->with_integer("qty", qty);
+        std::size_t string_pairs = 0;
+        for (const auto& pair : sink->as_pstree()->native()) {
+            if (pair.index != *symbol_slot && pair.index != *venue_slot) continue;
+            ++string_pairs;
+            const auto* id = std::get_if<std::int64_t>(&pair.val);
+            EXPECT_NE(id, nullptr) << "slot " << pair.index << " holds a string, not its id";
+            const bool referenced = symbol == "AAPL" || symbol == "MSFT" || symbol == "GOOG";
+            if (id && pair.index == *symbol_slot) EXPECT_EQ(*id >= 0, referenced) << symbol;
+        }
+        EXPECT_EQ(string_pairs, 2u);
+        auto ids = engine->search(*sink);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    using ids = std::vector<uint64_t>;
+    EXPECT_EQ(run("AAPL", "XNAS", 1), (ids{1, 4}));
+    EXPECT_EQ(run("MSFT", "XNAS", 20), (ids{2, 3, 4, 5}));
+    EXPECT_EQ(run("GOOG", "XNYS", 20), (ids{2}));
+    // Strings no subscription references: unequal to every literal, so <> and not-in match.
+    EXPECT_EQ(run("ZZZZ", "XLON", 20), (ids{2, 4}));
+    EXPECT_EQ(run("", "", 0), (ids{2, 4}));
+}
