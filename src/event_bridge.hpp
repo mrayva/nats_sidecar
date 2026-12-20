@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "match_timing.hpp"
 #include "matching_engine.hpp"
+#include "pstree_event_sink.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -325,7 +326,52 @@ inline arrow_column_read plan_arrow_read(attribute_type type, const arrow::Array
     return r;
 }
 
-// populate_value() for one cell of a column planned by plan_arrow_read() (kind != generic).
+// Decodes one cell of a column planned by plan_arrow_read() (kind != generic) and hands it to
+// `out`: out.undefined(), out.integer(int64), out.real(double), out.string(string_view) or
+// out.boolean(bool) - populate_value()'s rules (null and NaN are undefined, an integer column
+// feeding a float attribute is widened). Shared by the event_sink path and pstree's direct one.
+template <typename Out>
+SIDECAR_ALWAYS_INLINE void read_arrow_cell(const arrow_column_read& a, std::int64_t row, Out& out) {
+    const std::int64_t i = a.offset + row;
+    if (a.kind == arrow_read::undefined ||
+        (a.validity && !arrow::bit_util::GetBit(a.validity, i))) {
+        out.undefined();
+        return;
+    }
+    auto number = [&](std::int64_t v) {
+        if (a.as_float) out.real(static_cast<double>(v)); else out.integer(v);
+    };
+    auto real = [&](double v) {
+        if (std::isnan(v)) out.undefined(); else out.real(v);
+    };
+    auto load = [&](auto tag) {
+        using T = decltype(tag);
+        T v;
+        std::memcpy(&v, a.values + i * static_cast<std::int64_t>(sizeof(T)), sizeof(T));
+        return v;
+    };
+    switch (a.kind) {
+        case arrow_read::i16: number(load(std::int16_t{})); break;
+        case arrow_read::i32: number(load(std::int32_t{})); break;
+        case arrow_read::i64: number(load(std::int64_t{})); break;
+        case arrow_read::u8:  number(load(std::uint8_t{})); break;
+        case arrow_read::u16: number(load(std::uint16_t{})); break;
+        case arrow_read::u32: number(load(std::uint32_t{})); break;
+        case arrow_read::f32: real(load(float{})); break;
+        case arrow_read::f64: real(load(double{})); break;
+        case arrow_read::str: {
+            const auto* off = reinterpret_cast<const std::int32_t*>(a.values) + i;
+            out.string(std::string_view(a.data + off[0], static_cast<std::size_t>(off[1] - off[0])));
+            break;
+        }
+        case arrow_read::boolean: out.boolean(arrow::bit_util::GetBit(a.values, i)); break;
+        case arrow_read::generic:
+        case arrow_read::undefined:
+            break;
+    }
+}
+
+// populate_value() for one planned cell, through the event_sink interface.
 inline void populate_arrow_cell(
     event_sink& builder,
     const planned_column& column,
@@ -333,59 +379,47 @@ inline void populate_arrow_cell(
     std::int64_t row,
     const std::shared_ptr<spdlog::logger>& log)
 {
-    const arrow_column_read& a = column.arrow;
-    const std::optional<std::size_t> slot = column.slot;
+    struct sink_out {
+        event_sink& b;
+        std::string_view key;
+        std::optional<std::size_t> slot;
+        void undefined() { b.with_undefined(key); }
+        void integer(std::int64_t v) { if (slot) b.with_integer_at(*slot, key, v); else b.with_integer(key, v); }
+        void real(double v) { if (slot) b.with_float_at(*slot, key, v); else b.with_float(key, v); }
+        void string(std::string_view v) { if (slot) b.with_string_at(*slot, key, v); else b.with_string(key, v); }
+        void boolean(bool v) { if (slot) b.with_boolean_at(*slot, key, v); else b.with_boolean(key, v); }
+    } out{builder, key_sv, column.slot};
     try {
-        const std::int64_t i = a.offset + row;
-        if (a.kind == arrow_read::undefined ||
-            (a.validity && !arrow::bit_util::GetBit(a.validity, i))) {
-            builder.with_undefined(key_sv);
-            return;
-        }
-        auto put_float = [&](double v) {
-            if (slot) builder.with_float_at(*slot, key_sv, v); else builder.with_float(key_sv, v);
-        };
-        auto put_number = [&](std::int64_t v) {
-            if (a.as_float) put_float(static_cast<double>(v));
-            else if (slot) builder.with_integer_at(*slot, key_sv, v);
-            else builder.with_integer(key_sv, v);
-        };
-        auto put_real = [&](double v) {
-            if (std::isnan(v)) builder.with_undefined(key_sv); else put_float(v);
-        };
-        auto load = [&](auto tag) {
-            using T = decltype(tag);
-            T v;
-            std::memcpy(&v, a.values + i * static_cast<std::int64_t>(sizeof(T)), sizeof(T));
-            return v;
-        };
-        switch (a.kind) {
-            case arrow_read::i16: put_number(load(std::int16_t{})); break;
-            case arrow_read::i32: put_number(load(std::int32_t{})); break;
-            case arrow_read::i64: put_number(load(std::int64_t{})); break;
-            case arrow_read::u8:  put_number(load(std::uint8_t{})); break;
-            case arrow_read::u16: put_number(load(std::uint16_t{})); break;
-            case arrow_read::u32: put_number(load(std::uint32_t{})); break;
-            case arrow_read::f32: put_real(load(float{})); break;
-            case arrow_read::f64: put_real(load(double{})); break;
-            case arrow_read::str: {
-                const auto* off = reinterpret_cast<const std::int32_t*>(a.values) + i;
-                std::string_view v(a.data + off[0], static_cast<std::size_t>(off[1] - off[0]));
-                if (slot) builder.with_string_at(*slot, key_sv, v); else builder.with_string(key_sv, v);
-                break;
-            }
-            case arrow_read::boolean: {
-                const bool v = arrow::bit_util::GetBit(a.values, i);
-                if (slot) builder.with_boolean_at(*slot, key_sv, v); else builder.with_boolean(key_sv, v);
-                break;
-            }
-            case arrow_read::generic:
-            case arrow_read::undefined:
-                break;
-        }
+        read_arrow_cell(column.arrow, row, out);
     } catch (const std::exception& e) {
         if (log) log->debug("event_bridge: failed to extract field '{}': {}", key_sv, e.what());
         try { builder.with_undefined(key_sv); } catch (...) {}
+    }
+}
+
+// The same, straight into pstree's event (column.slot must be set): exactly what the
+// pstree_event_sink's with_*_at() calls would do, minus a virtual call per cell. Undefined is
+// nothing at all, as pstree_event_sink::with_undefined() is.
+inline void populate_arrow_cell_pstree(
+    pstree_event_sink& sink,
+    const planned_column& column,
+    std::string_view key_sv,
+    std::int64_t row,
+    const std::shared_ptr<spdlog::logger>& log)
+{
+    struct pstree_out {
+        pstree_event_sink& s;
+        std::size_t slot;
+        void undefined() {}
+        void integer(std::int64_t v) { s.assign<std::int64_t>(slot, v); }
+        void real(double v) { s.assign<double>(slot, v); }
+        void string(std::string_view v) { s.assign<std::string>(slot, v); }
+        void boolean(bool v) { s.assign<bool>(slot, v); }
+    } out{sink, *column.slot};
+    try {
+        read_arrow_cell(column.arrow, row, out);
+    } catch (const std::exception& e) {
+        if (log) log->debug("event_bridge: failed to extract field '{}': {}", key_sv, e.what());
     }
 }
 
@@ -450,6 +484,7 @@ bool populate_event_planned(
         }
     } else {
         const std::int64_t r = row.current_row();                        // ArrowColumnarRows
+        pstree_event_sink* const direct = builder.as_pstree();
         for (std::size_t i = 0; i < plan.size(); ++i) {
             const auto& column = plan[i];
             if (!column) continue;
@@ -461,7 +496,11 @@ bool populate_event_planned(
                 populate_value(builder, column->type, column->decimal_scale, key,
                                value, log, column->slot);
             } else if (column->arrow.kind != arrow_read::generic) {
-                populate_arrow_cell(builder, *column, key, r, log);
+                if (direct && column->slot) {
+                    populate_arrow_cell_pstree(*direct, *column, key, r, log);
+                } else {
+                    populate_arrow_cell(builder, *column, key, r, log);
+                }
             } else {
                 populate_value(builder, column->type, column->decimal_scale, key,
                                row.cell_at(i), log, column->slot);

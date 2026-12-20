@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "subscription_manager.hpp"
 #include "recording_event_sink.hpp"
+#include "pstree_event_sink.hpp"
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/null_sink.h>
@@ -1168,4 +1169,90 @@ TEST(arrow_columnar_rows, string_validation_agrees_with_arrow_validate_full) {
     // Both outcomes were exercised in volume.
     EXPECT_GT(accepted, 2000);
     EXPECT_GT(rejected, 2000);
+}
+
+// --- pstree's direct event fill ---
+// With a pstree engine, populate_event_planned() writes directly-planned Arrow cells straight into
+// pstree_event_sink (as_pstree()) instead of through with_*_at(). The pstree event it builds must
+// be identical, pair for pair, to the one populate_event() builds by name - with one sink reused
+// across rows as match_columnar_batch() does, so nulls shifting later columns to other pair
+// positions (and so other value types at a position) are exercised.
+
+namespace {
+
+std::vector<std::pair<std::size_t, pstree::Value>> pairs_of(sidecar::event_sink& sink) {
+    std::vector<std::pair<std::size_t, pstree::Value>> out;
+    for (const auto& p : sink.as_pstree()->native()) out.emplace_back(p.index, p.val);
+    return out;
+}
+
+} // namespace
+
+TEST(event_bridge_arrow, pstree_direct_fill_matches_populate_event) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<sidecar::attribute_def> defs = {
+        {"i16", sidecar::attribute_type::integer, std::nullopt},
+        {"u32", sidecar::attribute_type::integer, std::nullopt},
+        {"i64f", sidecar::attribute_type::float_val, std::nullopt},
+        {"f32", sidecar::attribute_type::float_val, std::nullopt},
+        {"f64", sidecar::attribute_type::float_val, std::nullopt},
+        {"str", sidecar::attribute_type::string, std::nullopt},
+        {"bin", sidecar::attribute_type::string, std::nullopt},
+        {"flag", sidecar::attribute_type::boolean, std::nullopt},
+        {"amount", sidecar::attribute_type::decimal, 4},
+        {"u64", sidecar::attribute_type::integer, std::nullopt},
+        {"mismatch", sidecar::attribute_type::integer, std::nullopt},
+    };
+    sidecar::attribute_schema schema(defs);
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, defs);
+    auto stream = build_arrow_ipc_stream(
+        {"str", "i16", "note", "amount", "u32", "i64f", "f32", "f64", "bin", "flag", "u64", "mismatch"},
+        {string_array({std::string("AAPL"), std::nullopt, std::string("caf\xc3\xa9"), std::string("")}),
+         typed_array<arrow::Int16Builder, int16_t>({-7, 3, std::nullopt, 32767}),
+         string_array({std::string("x"), std::string("y"), std::string("z"), std::nullopt}),
+         decimal128_array({std::string("123.45"), std::nullopt, std::string("-0.01"), std::string("1")}, 10, 2),
+         uint32_array({4294967295u, std::nullopt, 3, 0}),
+         int64_array({std::nullopt, -5, 1LL << 40, 0}),
+         typed_array<arrow::FloatBuilder, float>({1.25f, static_cast<float>(nan), std::nullopt, -0.0f}),
+         double_array({nan, 2.5, std::nullopt, 1e300}),
+         binary_array({std::string("ab"), std::string(""), std::nullopt, std::string("zz")}),
+         bool_array({true, std::nullopt, false, true}),
+         uint64_array({std::numeric_limits<uint64_t>::max(), 5, std::nullopt, 7}),
+         double_array({1.0, std::nullopt, 2.0, 3.0})});
+    auto log = make_log();
+
+    auto by_name_sink = engine->make_event();
+    auto direct_sink = engine->make_event();
+    ASSERT_NE(direct_sink->as_pstree(), nullptr);
+    sidecar::ArrowColumnarRows rows_a(as_span(stream));
+    sidecar::ArrowColumnarRows rows_b(as_span(stream));
+    const auto plan = sidecar::plan_columns(schema, *engine, rows_b);
+    std::size_t direct_columns = 0;
+    for (const auto& c : plan) {
+        if (c && c->slot && c->arrow.kind != sidecar::arrow_read::generic) ++direct_columns;
+    }
+    EXPECT_GE(direct_columns, 8u);
+
+    auto it_a = rows_a.begin();
+    std::size_t n = 0;
+    for (auto it_b = rows_b.begin(); it_b != rows_b.end(); ++it_b, ++it_a, ++n) {
+        ASSERT_TRUE(sidecar::populate_event(*by_name_sink, schema, *it_a, log));
+        ASSERT_TRUE(sidecar::populate_event_planned(*direct_sink, plan, *it_b, log));
+        auto expected = pairs_of(*by_name_sink);
+        auto actual = pairs_of(*direct_sink);
+        // populate_event() visits columns in batch order too, so even the pair order agrees.
+        EXPECT_EQ(actual.size(), expected.size()) << "row " << n;
+        for (std::size_t k = 0; k < std::min(actual.size(), expected.size()); ++k) {
+            EXPECT_EQ(actual[k].first, expected[k].first) << "row " << n << " pair " << k;
+            const bool same = actual[k].second.index() == expected[k].second.index() &&
+                (actual[k].second == expected[k].second ||
+                 (std::holds_alternative<double>(actual[k].second) &&
+                  std::isnan(std::get<double>(actual[k].second)) &&
+                  std::isnan(std::get<double>(expected[k].second))));
+            EXPECT_TRUE(same) << "row " << n << " pair " << k;
+        }
+        by_name_sink->as_pstree()->reset();
+        direct_sink->as_pstree()->reset();
+    }
+    EXPECT_EQ(n, 4u);
 }

@@ -90,9 +90,14 @@ private:
 // only once, at the point it actually needs a null-terminated C string for
 // the Rust FFI boundary - see atree.hpp), so requiring an owned std::string
 // here would just be a second, redundant allocation on top of that one.
+class pstree_event_sink;
+
 class event_sink {
 public:
     virtual ~event_sink() = default;
+    // This sink as pstree's concrete sink (pstree_event_sink.hpp), or nullptr for any other
+    // engine's - lets populate_event_planned() fill a pstree event without virtual calls.
+    virtual pstree_event_sink* as_pstree() noexcept { return nullptr; }
     virtual void with_boolean(std::string_view name, bool value) = 0;
     virtual void with_integer(std::string_view name, int64_t value) = 0;
     virtual void with_float(std::string_view name, double value) = 0;
