@@ -97,7 +97,9 @@
 #include <random>
 #include <sys/resource.h>
 #include <stdexcept>
+#include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -422,6 +424,25 @@ const char* engine_name(sidecar::engine_type e) {
 
 } // namespace
 
+// `input=js` (argument 10; default core): every input batch is enqueued as a JetStream-consumer
+// message, so the worker pool acks it after its publish (or at once when nothing matched). The
+// ack does what nats_asio's js_subscription::send_ack() does - a "+ACK" PUB to the message's
+// reply subject on the connection - but on the output connection and without a JetStream stream
+// in front, so the measured cost is the sidecar's ack path rather than server-side JetStream.
+struct bench_js_subscription : sidecar_test::fake_js_subscription {
+    using sidecar_test::fake_js_subscription::ack;
+    nats_asio::iconnection_sptr conn;
+    std::atomic<uint64_t> acks{0};
+    asio::awaitable<nats_asio::status> ack(const nats_asio::js_message& msg) override {
+        static constexpr std::string_view kAck = "+ACK";
+        auto st = co_await conn->publish(*msg.msg.reply_to,
+                                         std::span<const char>(kAck.data(), kAck.size()),
+                                         std::nullopt);
+        acks.fetch_add(1, std::memory_order_relaxed);
+        co_return st;
+    }
+};
+
 int main(int argc, char** argv) {
     std::size_t k = argc > 1 ? std::stoul(argv[1]) : 3000;
     double s = argc > 2 ? std::stod(argv[2]) : 100000.0;
@@ -432,6 +453,7 @@ int main(int argc, char** argv) {
     std::string publish = argc > 7 ? argv[7] : "fake";
     std::string record_shape = argc > 8 ? argv[8] : "narrow";
     std::string subs = argc > 9 ? argv[9] : "price";
+    std::string input_mode = argc > 10 ? argv[10] : "core";
 
     if (input_format != "arrow" && input_format != "msgpack") {
         std::fprintf(stderr, "unknown input_format '%s' (expected arrow|msgpack)\n",
@@ -451,6 +473,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "unknown subs '%s' (expected price|mixed)\n", subs.c_str());
         return 1;
     }
+    if (input_mode != "core" && input_mode != "js") {
+        std::fprintf(stderr, "unknown input '%s' (expected core|js)\n", input_mode.c_str());
+        return 1;
+    }
+    const bool js_input = (input_mode == "js");
     bool use_arrow = (input_format == "arrow");
     bool wide = (record_shape == "wide");
 
@@ -547,20 +574,36 @@ int main(int argc, char** argv) {
         conn = std::make_shared<sidecar_test::fake_connection>();
     }
     sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, log);
+    auto js_sub = std::make_shared<bench_js_subscription>();
+    js_sub->conn = conn;
 
     pool.start();
 
     std::printf("K requested=%zu actual=%zu (rejected=%zu)  total_rows=%zu (%zu batches of %zu)  "
                 "worker_threads=%u  engine=%s  input_format=%s  publish=%s  record_shape=%s  "
-                "subs=%s\n",
+                "subs=%s  input=%s\n",
                k, actual_k, rejected, total_rows, total_batches, kBatchSize, worker_threads,
                engine_name(engine), input_format.c_str(), publish.c_str(), record_shape.c_str(),
-               subs.c_str());
+               subs.c_str(), input_mode.c_str());
 
     auto t0 = std::chrono::steady_clock::now();
     std::size_t enqueued = 0;
+    uint64_t seq = 0;
     for (auto& batch : batches) {
-        if (pool.enqueue(std::move(batch), /*columnar=*/true)) ++enqueued;
+        if (js_input) {
+            ++seq;
+            nats_asio::js_message jm;
+            jm.stream = "BENCH";
+            jm.consumer = "sidecar";
+            jm.stream_sequence = seq;
+            jm.consumer_sequence = seq;
+            // Same shape as a real JetStream ack subject.
+            jm.msg.reply_to = "$JS.ACK.BENCH.sidecar.1." + std::to_string(seq) + "." +
+                              std::to_string(seq) + ".1734567890123456789.0";
+            if (pool.enqueue(std::move(batch), std::move(jm), js_sub, /*columnar=*/true)) ++enqueued;
+        } else if (pool.enqueue(std::move(batch), /*columnar=*/true)) {
+            ++enqueued;
+        }
     }
     // Tight busy-loop, no sleep - the whole point of not reusing drive_until() here.
     while (pool.get_stats().processed < enqueued) {
@@ -588,7 +631,8 @@ int main(int argc, char** argv) {
     // Output side: `published` above is a snapshot taken the moment the workers finish - the I/O
     // thread is usually still writing then, so it says nothing about publish throughput on its
     // own. Wait for every spawned publish task to finish and report the total.
-    while (pool.get_stats().publish_inflight > 0) {
+    while (pool.get_stats().publish_inflight > 0 ||
+           (js_input && js_sub->acks.load(std::memory_order_relaxed) < enqueued)) {
         std::this_thread::yield();
     }
     auto t2 = std::chrono::steady_clock::now();
@@ -605,6 +649,7 @@ int main(int argc, char** argv) {
     // (see the publish caps above), and avg_match_us then includes cold-memory cost.
     struct rusage usage {};
     getrusage(RUSAGE_SELF, &usage);
+    if (js_input) std::printf("acks=%llu\n", (unsigned long long)js_sub->acks.load());
     std::printf("peak_rss_mb=%.1f\n", static_cast<double>(usage.ru_maxrss) / 1024.0); // KiB on Linux
 
     pool.stop();
