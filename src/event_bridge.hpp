@@ -432,6 +432,85 @@ inline void populate_arrow_cell_pstree(
     }
 }
 
+// One column of pstree's direct row filler (fill_pstree_row()): what plan_arrow_read() decided for
+// it, plus its pstree slot, copied out of the plan into one flat array.
+struct pstree_fill_column {
+    arrow_read kind;
+    bool as_float;
+    std::size_t slot;
+    const std::uint8_t* validity;
+    std::int64_t offset;
+    const std::uint8_t* values;
+    const char* data;
+};
+using pstree_fill_plan = std::vector<pstree_fill_column>;
+
+// The batch's columns as fill_pstree_row() reads them, or nullopt if any planned column can't
+// take that path (a repeated column name, a `generic` read, an attribute pstree has no slot
+// for) - such a batch keeps going through populate_event_planned(). A column that is undefined
+// in every row is left out: pstree's event has nothing for undefined.
+inline std::optional<pstree_fill_plan> plan_pstree_fill(const column_plan& plan) {
+    pstree_fill_plan cols;
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        const auto& column = plan[i];
+        if (!column) continue;
+        if (column->source != i || column->arrow.kind == arrow_read::generic || !column->slot) {
+            return std::nullopt;
+        }
+        const arrow_column_read& a = column->arrow;
+        if (a.kind == arrow_read::undefined) continue;
+        cols.push_back({a.kind, a.as_float, *column->slot, a.validity, a.offset, a.values, a.data});
+    }
+    return cols;
+}
+
+// One row of an Arrow batch straight into pstree's event: exactly the pairs
+// populate_event_planned() -> populate_arrow_cell_pstree() would assign, in the same order, by
+// the same rules as read_arrow_cell() (null and NaN are undefined, an integer column feeding a
+// float attribute is widened) - but one inlined loop per row instead of a call, a stack frame
+// and a type switch per cell, which profiling (2026-12-21) put at ~39% of light-output worker
+// cycles. Only allocation can throw here; the caller handles that per row.
+SIDECAR_ALWAYS_INLINE void fill_pstree_row(pstree_event_sink& sink, const pstree_fill_plan& cols,
+                                           std::int64_t row) {
+    for (const pstree_fill_column& c : cols) {
+        const std::int64_t i = c.offset + row;
+        if (c.validity && !arrow::bit_util::GetBit(c.validity, i)) continue;
+        auto load = [&](auto tag) SIDECAR_LAMBDA_INLINE {
+            using T = decltype(tag);
+            T v;
+            std::memcpy(&v, c.values + i * static_cast<std::int64_t>(sizeof(T)), sizeof(T));
+            return v;
+        };
+        auto number = [&](std::int64_t v) SIDECAR_LAMBDA_INLINE {
+            if (c.as_float) sink.assign<double>(c.slot, static_cast<double>(v));
+            else sink.assign<std::int64_t>(c.slot, v);
+        };
+        auto real = [&](double v) SIDECAR_LAMBDA_INLINE {
+            if (!std::isnan(v)) sink.assign<double>(c.slot, v);
+        };
+        switch (c.kind) {
+            case arrow_read::i16: number(load(std::int16_t{})); break;
+            case arrow_read::i32: number(load(std::int32_t{})); break;
+            case arrow_read::i64: number(load(std::int64_t{})); break;
+            case arrow_read::u8:  number(load(std::uint8_t{})); break;
+            case arrow_read::u16: number(load(std::uint16_t{})); break;
+            case arrow_read::u32: number(load(std::uint32_t{})); break;
+            case arrow_read::f32: real(load(float{})); break;
+            case arrow_read::f64: real(load(double{})); break;
+            case arrow_read::str: {
+                const auto* off = reinterpret_cast<const std::int32_t*>(c.values) + i;
+                sink.assign_string(c.slot, std::string_view(
+                    c.data + off[0], static_cast<std::size_t>(off[1] - off[0])));
+                break;
+            }
+            case arrow_read::boolean: sink.assign<bool>(c.slot, arrow::bit_util::GetBit(c.values, i)); break;
+            case arrow_read::generic:
+            case arrow_read::undefined:
+                break;
+        }
+    }
+}
+
 template <typename Rows>
 column_plan plan_columns(const attribute_schema& schema, const matching_engine& tree,
                          const Rows& rows) {

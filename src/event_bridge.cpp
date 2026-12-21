@@ -70,6 +70,41 @@ namespace {
 // (originally `template<typename Protocol>` deriving both the reader AND the writer from one
 // type) is what lets input and output format decouple - see config::output_format's own
 // comment for why (Arrow has no single-row encoder, so it can never be its own OutProtocol).
+namespace {
+// pstree's direct row filler for this batch (plan_pstree_fill()), when the batch is Arrow and the
+// reused event is pstree's; nullopt sends every row through populate_event_planned().
+template <typename Rows>
+std::optional<pstree_fill_plan> direct_pstree_fill(event_sink* reused_event, const column_plan& plan) {
+    if constexpr (std::is_same_v<Rows, ArrowColumnarRows>) {
+        if (reused_event && reused_event->as_pstree()) return plan_pstree_fill(plan);
+    }
+    return std::nullopt;
+}
+
+// Fills `event` from `row`: through `fill` when set (`event` is then pstree's sink), else
+// through populate_event_planned(). False if the row can't be filled.
+template <typename Row>
+bool fill_row(event_sink& event, const std::optional<pstree_fill_plan>& fill,
+              const column_plan& plan, Row& row, const std::shared_ptr<spdlog::logger>& log) {
+    if constexpr (requires { row.current_row(); }) {
+        if (fill) {
+            if (!row.isMap()) {
+                if (log) log->debug("event_bridge: payload is not a map");
+                return false;
+            }
+            try {
+                fill_pstree_row(static_cast<pstree_event_sink&>(event), *fill, row.current_row());
+                return true;
+            } catch (const std::exception& e) {
+                if (log) log->warn("event_bridge: failed to fill pstree event: {}", e.what());
+                return false;
+            }
+        }
+    }
+    return populate_event_planned(event, plan, row, log);
+}
+} // namespace
+
 template <typename OutProtocol, typename Rows>
 std::optional<std::vector<row_match>> match_columnar_batch(
     const matching_engine& tree,
@@ -99,11 +134,12 @@ std::optional<std::vector<row_match>> match_columnar_batch(
     // Resolve the schema against this batch's columns once, not once per row (see
     // plan_columns()'s own comment in event_bridge.hpp).
     const column_plan plan = plan_columns(schema, tree, rows);
+    const auto fill = direct_pstree_fill<Rows>(reused_event.get(), plan);
 
     auto process_row = [&](std::size_t i, auto&& row) -> bool {
         std::unique_ptr<event_sink> fresh_event = reuse_event ? nullptr : tree.make_event();
         event_sink& event = reuse_event ? *reused_event : *fresh_event;
-        auto matches = populate_event_planned(event, plan, row, log)
+        auto matches = fill_row(event, fill, plan, row, log)
             ? search_populated(tree, event, log)
             : std::nullopt;
         if (!matches) {
@@ -193,6 +229,7 @@ std::optional<columnar_count_estimate> count_columnar_rows_batch(
         if (auto* direct = reused_event->as_pstree()) direct->enable_string_id_cache();
     }
     const column_plan plan = plan_columns(schema, tree, rows);
+    const auto fill = direct_pstree_fill<Rows>(reused_event.get(), plan);
 
     columnar_count_estimate estimate;
     std::size_t row_count = 0;
@@ -201,7 +238,7 @@ std::optional<columnar_count_estimate> count_columnar_rows_batch(
         ++row_count;
         std::unique_ptr<event_sink> fresh_event = reuse_event ? nullptr : tree.make_event();
         event_sink& event = reuse_event ? *reused_event : *fresh_event;
-        auto count = populate_event_planned(event, plan, row, log)
+        auto count = fill_row(event, fill, plan, row, log)
             ? count_populated(tree, event, log)
             : std::nullopt;
         if (!count) {

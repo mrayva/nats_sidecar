@@ -1258,6 +1258,103 @@ TEST(event_bridge_arrow, pstree_direct_fill_matches_populate_event) {
     EXPECT_EQ(n, 4u);
 }
 
+// fill_pstree_row() - the per-batch direct row filler match_columnar_batch() uses when every
+// planned column can take the direct path - must build the same pstree event, pair for pair, as
+// populate_event() does by name: every integer width, integer widened to float, both float
+// widths with NaN, strings and binary (as interned ids), booleans, nulls in every column, and a
+// column whose type never fits its attribute (left out entirely). One sink is reused across rows.
+TEST(event_bridge_arrow, pstree_row_filler_matches_populate_event) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<sidecar::attribute_def> defs = {
+        {"i16", sidecar::attribute_type::integer, std::nullopt},
+        {"i32", sidecar::attribute_type::integer, std::nullopt},
+        {"i64", sidecar::attribute_type::integer, std::nullopt},
+        {"u8", sidecar::attribute_type::integer, std::nullopt},
+        {"u16", sidecar::attribute_type::integer, std::nullopt},
+        {"u32", sidecar::attribute_type::integer, std::nullopt},
+        {"i64f", sidecar::attribute_type::float_val, std::nullopt},
+        {"u16f", sidecar::attribute_type::float_val, std::nullopt},
+        {"f32", sidecar::attribute_type::float_val, std::nullopt},
+        {"f64", sidecar::attribute_type::float_val, std::nullopt},
+        {"str", sidecar::attribute_type::string, std::nullopt},
+        {"bin", sidecar::attribute_type::string, std::nullopt},
+        {"flag", sidecar::attribute_type::boolean, std::nullopt},
+        {"mismatch", sidecar::attribute_type::integer, std::nullopt},
+    };
+    sidecar::attribute_schema schema(defs);
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, defs);
+    engine->insert(1, "str = \"AAPL\"");
+    engine->insert(2, "bin = \"zz\" and i16 > 0");
+    auto stream = build_arrow_ipc_stream(
+        {"str", "i16", "note", "u32", "i64f", "f32", "f64", "bin", "flag", "mismatch",
+         "i32", "i64", "u8", "u16", "u16f"},
+        {string_array({std::string("AAPL"), std::nullopt, std::string("caf\xc3\xa9"), std::string(""), std::string("AAPL")}),
+         typed_array<arrow::Int16Builder, int16_t>({-7, 3, std::nullopt, 32767, 1}),
+         string_array({std::string("x"), std::string("y"), std::string("z"), std::nullopt, std::string("w")}),
+         uint32_array({4294967295u, std::nullopt, 3, 0, 9}),
+         int64_array({std::nullopt, -5, 1LL << 40, 0, 2}),
+         typed_array<arrow::FloatBuilder, float>({1.25f, static_cast<float>(nan), std::nullopt, -0.0f, 3.5f}),
+         double_array({nan, 2.5, std::nullopt, 1e300, -1.0}),
+         binary_array({std::string("ab"), std::string(""), std::nullopt, std::string("zz"), std::string("zz")}),
+         bool_array({true, std::nullopt, false, true, false}),
+         double_array({1.0, std::nullopt, 2.0, 3.0, 4.0}),
+         typed_array<arrow::Int32Builder, int32_t>({-2147483647 - 1, 0, std::nullopt, 7, 8}),
+         int64_array({std::numeric_limits<int64_t>::min(), std::nullopt, 5, -1, 0}),
+         uint8_array({255, 0, std::nullopt, 1, 2}),
+         uint16_array({65535, std::nullopt, 0, 4, 5}),
+         uint16_array({std::nullopt, 65535, 1, 0, 6})});
+    auto log = make_log();
+
+    auto by_name_sink = engine->make_event();
+    auto direct_sink = engine->make_event();
+    sidecar::ArrowColumnarRows rows_a(as_span(stream));
+    sidecar::ArrowColumnarRows rows_b(as_span(stream));
+    const auto plan = sidecar::plan_columns(schema, *engine, rows_b);
+    const auto fill = sidecar::plan_pstree_fill(plan);
+    ASSERT_TRUE(fill.has_value()) << "every column of this batch takes the direct path";
+    EXPECT_EQ(fill->size(), 13u) << "15 columns, minus 'note' (not in the schema) and 'mismatch' (always undefined)";
+
+    auto it_a = rows_a.begin();
+    std::size_t n = 0;
+    for (auto it_b = rows_b.begin(); it_b != rows_b.end(); ++it_b, ++it_a, ++n) {
+        ASSERT_TRUE(sidecar::populate_event(*by_name_sink, schema, *it_a, log));
+        sidecar::fill_pstree_row(*direct_sink->as_pstree(), *fill, (*it_b).current_row());
+        auto expected = pairs_of(*by_name_sink);
+        auto actual = pairs_of(*direct_sink);
+        ASSERT_EQ(actual.size(), expected.size()) << "row " << n;
+        for (std::size_t k = 0; k < actual.size(); ++k) {
+            EXPECT_EQ(actual[k].first, expected[k].first) << "row " << n << " pair " << k;
+            EXPECT_TRUE(actual[k].second.index() == expected[k].second.index() &&
+                        actual[k].second == expected[k].second) << "row " << n << " pair " << k;
+        }
+        EXPECT_EQ(engine->search(*by_name_sink), engine->search(*direct_sink)) << "row " << n;
+    }
+    EXPECT_EQ(n, 5u);
+}
+
+// A column the direct filler can't read (decimal, uint64, a repeated name) keeps the whole batch
+// on populate_event_planned().
+TEST(event_bridge_arrow, pstree_row_filler_declines_batches_with_generic_columns) {
+    std::vector<sidecar::attribute_def> defs = {
+        {"qty", sidecar::attribute_type::integer, std::nullopt},
+        {"amount", sidecar::attribute_type::decimal, 4},
+        {"big", sidecar::attribute_type::integer, std::nullopt},
+    };
+    sidecar::attribute_schema schema(defs);
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, defs);
+    auto plan_for = [&](const std::vector<char>& stream) {
+        sidecar::ArrowColumnarRows rows(as_span(stream));
+        return sidecar::plan_pstree_fill(sidecar::plan_columns(schema, *engine, rows));
+    };
+    EXPECT_TRUE(plan_for(build_arrow_ipc_stream({"qty"}, {int64_array({1, 2})})).has_value());
+    EXPECT_FALSE(plan_for(build_arrow_ipc_stream(
+        {"qty", "amount"}, {int64_array({1, 2}), decimal128_array({std::string("1.5"), std::nullopt}, 10, 2)})).has_value());
+    EXPECT_FALSE(plan_for(build_arrow_ipc_stream(
+        {"qty", "big"}, {int64_array({1, 2}), uint64_array({1, 2})})).has_value());
+    EXPECT_FALSE(plan_for(build_arrow_ipc_stream(
+        {"qty", "qty"}, {int64_array({1, 2}), int64_array({3, 4})})).has_value());
+}
+
 // --- per-thread schema cache (ArrowColumnarRows::open_cached) ---
 // A message whose schema bytes equal the worker thread's last schema is decoded against the cached
 // Schema. It must read exactly what the full path reads, reject exactly what it rejects, and never
