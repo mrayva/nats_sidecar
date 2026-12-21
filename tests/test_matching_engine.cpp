@@ -1051,3 +1051,86 @@ TEST(matching_engine_pstree, string_attributes_are_stored_as_interned_ids) {
     EXPECT_EQ(run("ZZZZ", "XLON", 20), (ids{2, 4}));
     EXPECT_EQ(run("", "", 0), (ids{2, 4}));
 }
+
+TEST(matching_engine_pstree, string_id_cache_returns_what_the_intern_table_does) {
+    // A batch's sink with the string-id cache on must put exactly the id idForEvent() would in
+    // every pair: for referenced and unreferenced strings, every length the cache keys exactly
+    // (0..16) and longer ones it skips, strings differing only in a byte the key has to cover
+    // (middle bytes, overlap regions), repeats (cache hits) and a long run of distinct values
+    // (which turns the cache off for the column part-way through).
+    std::vector<sidecar::attribute_def> attrs = {
+        {"symbol", sidecar::attribute_type::string, std::nullopt},
+        {"venue", sidecar::attribute_type::string, std::nullopt},
+    };
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, attrs);
+    std::vector<std::string> values;
+    for (std::size_t n = 0; n <= 24; ++n) {
+        std::string base(n, 'a');
+        for (std::size_t i = 0; i < n; ++i) base[i] = static_cast<char>('a' + (i * 7) % 26);
+        values.push_back(base);
+        for (std::size_t pos = 0; pos < n; ++pos) {         // one byte changed at every position
+            std::string v = base;
+            v[pos] = static_cast<char>(v[pos] == 'Z' ? 'Y' : 'Z');
+            values.push_back(v);
+        }
+    }
+    uint64_t sub_id = 1;
+    for (std::size_t i = 0; i < values.size(); i += 3) {   // a third of them referenced
+        engine->insert(sub_id++, "symbol = \"" + values[i] + "\"");
+        engine->insert(sub_id++, "venue = \"" + values[i] + "\"");
+    }
+    const auto symbol_slot = engine->attribute_slot("symbol");
+    const auto venue_slot = engine->attribute_slot("venue");
+    ASSERT_TRUE(symbol_slot && venue_slot);
+
+    auto plain_holder = engine->make_event();
+    auto cached_holder = engine->make_event();
+    auto& plain = *plain_holder->as_pstree();
+    auto& cached = *cached_holder->as_pstree();
+    cached.enable_string_id_cache();
+
+    // Runs of one character: every length from 8 to 16 (and from 4 to 7) gives the same key
+    // words, so only the length tells them apart.
+    std::vector<std::string> runs;
+    for (std::size_t n = 0; n <= 24; ++n) {
+        runs.push_back(std::string(n, 'a'));
+        runs.push_back(std::string(n, 'b'));
+    }
+    for (std::size_t i = 0; i < runs.size(); i += 2) {
+        engine->insert(sub_id++, "symbol = \"" + runs[i] + "\"");
+    }
+
+    std::vector<std::string> rows;
+    for (int round = 0; round < 3; ++round) {
+        for (int r = 0; r < 200; ++r) rows.push_back(values[static_cast<std::size_t>(r) % 7]); // repeats
+        for (int rep = 0; rep < 2; ++rep) {
+            for (const auto& v : runs) rows.push_back(v);  // run-length strings, each twice
+        }
+        for (const auto& v : values) rows.push_back(v);                                    // all distinct
+    }
+    std::size_t checked = 0;
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        const std::string& sym = rows[r];
+        const std::string& ven = rows[rows.size() - 1 - r];
+        for (auto* s : {&plain, &cached}) {
+            s->with_string_at(*symbol_slot, "symbol", sym);
+            s->with_string_at(*venue_slot, "venue", ven);
+        }
+        const auto& a = plain.native();
+        const auto& b = cached.native();
+        ASSERT_EQ(a.size(), b.size());
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            ASSERT_EQ(a[i].index, b[i].index);
+            ASSERT_EQ(std::get<std::int64_t>(a[i].val), std::get<std::int64_t>(b[i].val))
+                << "row " << r << " slot " << a[i].index << " value '"
+                << (a[i].index == *symbol_slot ? sym : ven) << "'";
+            ++checked;
+        }
+        auto x = engine->search(plain);
+        auto y = engine->search(cached);
+        std::sort(x.begin(), x.end());
+        std::sort(y.begin(), y.end());
+        ASSERT_EQ(x, y) << "row " << r;
+    }
+    EXPECT_EQ(checked, rows.size() * 2);
+}

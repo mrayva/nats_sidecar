@@ -7,6 +7,9 @@
 #include "matching_engine.hpp"
 #include <pstree/pst_dynamic.hpp>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -116,11 +119,80 @@ public:
     // under one tree_read_guard (subscription_manager), so none can come between.
     SIDECAR_ALWAYS_INLINE void assign_string(std::size_t slot, std::string_view value) {
         if (const pstree::StringInternTable* ids = m_string_ids[slot]) {
-            assign<std::int64_t>(slot, ids->idForEvent(value));
+            assign<std::int64_t>(slot, m_id_cache ? cached_id(*ids, slot, value)
+                                                  : ids->idForEvent(value));
         } else {
             assign<std::string>(slot, value);
         }
     }
+
+    // Remember string ids for the rest of this sink's life - one columnar batch, filled and
+    // searched under one tree_read_guard, so a remembered id stays what idForEvent() would
+    // return. A batch's string columns usually repeat a few values (an exchange, a symbol), and
+    // a repeat then costs a direct-mapped probe instead of hashing the bytes and comparing them
+    // against the intern table. Off by default: a single-row message has nothing to repeat.
+    void enable_string_id_cache() {
+        if (!m_id_cache) m_id_cache = std::make_unique<id_cache_slot[]>(m_string_ids.size());
+    }
+
+private:
+    // Strings up to 16 bytes are keyed exactly by their bytes: (a, b, n) below is the same
+    // in-bounds word extraction pstree's own hashBytes() starts from, and determines the string
+    // (for 8..16 bytes the two words overlap; for 4..7 the two 4-byte halves overlap; for 1..3
+    // the first, middle and last bytes are every byte). Longer strings skip the cache.
+    struct id_cache_entry {
+        std::uint64_t a = 0, b = 0;
+        std::uint32_t n = kEmptyEntry;
+        std::int64_t id = 0;
+    };
+    static constexpr std::uint32_t kEmptyEntry = 0xffffffffu;
+    static constexpr std::size_t kCacheBits = 5; // 32 entries per string column
+    // After kProbeWindow lookups, a column that hit less than half the time stops using the
+    // cache for the rest of the batch, so many-valued columns pay only for the window.
+    static constexpr std::uint32_t kProbeWindow = 128;
+    struct id_cache_slot {
+        id_cache_entry entries[std::size_t{1} << kCacheBits];
+        std::uint32_t lookups = 0, hits = 0;
+        bool off = false;
+    };
+
+    SIDECAR_ALWAYS_INLINE static std::uint64_t load64(const char* p) noexcept {
+        std::uint64_t v; std::memcpy(&v, p, 8); return v;
+    }
+    SIDECAR_ALWAYS_INLINE static std::uint64_t load32(const char* p) noexcept {
+        std::uint32_t v; std::memcpy(&v, p, 4); return v;
+    }
+
+    SIDECAR_ALWAYS_INLINE std::int64_t cached_id(const pstree::StringInternTable& ids,
+                                                 std::size_t slot, std::string_view value) {
+        id_cache_slot& c = m_id_cache[slot];
+        const std::size_t n = value.size();
+        if (c.off || n > 16) return ids.idForEvent(value);
+        const char* p = value.data();
+        std::uint64_t a = 0, b = 0;
+        if (n >= 8) {
+            a = load64(p);
+            b = load64(p + n - 8);
+        } else if (n >= 4) {
+            a = (load32(p) << 32) | load32(p + n - 4);
+        } else if (n > 0) {
+            const auto* u = reinterpret_cast<const unsigned char*>(p);
+            a = (std::uint64_t{u[0]} << 16) | (std::uint64_t{u[n >> 1]} << 8) | u[n - 1];
+        }
+        const std::uint64_t mix = (a ^ (b * 0x9e3779b97f4a7c15ULL) ^ n) * 0xbf58476d1ce4e5b9ULL;
+        id_cache_entry& e = c.entries[mix >> (64 - kCacheBits)];
+        ++c.lookups;
+        if (e.n == n && e.a == a && e.b == b) {
+            ++c.hits;
+            return e.id;
+        }
+        const std::int64_t id = ids.idForEvent(value);
+        e = id_cache_entry{a, b, static_cast<std::uint32_t>(n), id};
+        if (c.lookups == kProbeWindow && c.hits < kProbeWindow / 2) c.off = true;
+        return id;
+    }
+
+public:
 
 private:
     // The next pair to fill: one kept from an earlier row, or a new one.
@@ -144,6 +216,7 @@ private:
     const std::vector<const pstree::StringInternTable*>& m_string_ids;
     pstree::IndexedEvent m_event;
     std::size_t m_used = 0; // pairs of m_event populated since the last reset()
+    std::unique_ptr<id_cache_slot[]> m_id_cache; // by slot; see enable_string_id_cache()
 };
 
 } // namespace sidecar

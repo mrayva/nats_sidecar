@@ -90,6 +90,11 @@ std::optional<std::vector<row_match>> match_columnar_batch(
     // overload, exactly as before this change.
     const bool reuse_event = tree.reuses_events();
     std::unique_ptr<event_sink> reused_event = reuse_event ? tree.make_event() : nullptr;
+    // The reused sink lives for this batch only, under the caller's tree_read_guard - what
+    // pstree_event_sink's string-id cache needs (see enable_string_id_cache()).
+    if (reused_event) {
+        if (auto* direct = reused_event->as_pstree()) direct->enable_string_id_cache();
+    }
 
     // Resolve the schema against this batch's columns once, not once per row (see
     // plan_columns()'s own comment in event_bridge.hpp).
@@ -182,6 +187,11 @@ std::optional<columnar_count_estimate> count_columnar_rows_batch(
 {
     const bool reuse_event = tree.reuses_events();
     std::unique_ptr<event_sink> reused_event = reuse_event ? tree.make_event() : nullptr;
+    // The reused sink lives for this batch only, under the caller's tree_read_guard - what
+    // pstree_event_sink's string-id cache needs (see enable_string_id_cache()).
+    if (reused_event) {
+        if (auto* direct = reused_event->as_pstree()) direct->enable_string_id_cache();
+    }
     const column_plan plan = plan_columns(schema, tree, rows);
 
     columnar_count_estimate estimate;

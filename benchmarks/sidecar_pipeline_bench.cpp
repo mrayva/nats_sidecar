@@ -112,8 +112,22 @@ std::vector<std::string> exchange_pool() {
     return {"NYSE", "NASDAQ", "ARCA", "BATS"};
 }
 
+// `symbols` (argument 11; default 8): the symbol pool's size. Beyond the 8 real tickers, synthetic
+// 5-character ones ("S0008", ...) are added - for measuring string handling with as many distinct
+// symbols as a real trade feed has rather than 8 that repeat in every batch. Subscriptions still
+// assume P(symbol = S) = 1/8 when sizing their price ranges, so with more symbols the shape-1
+// subscriptions match less than 1/s.
+std::size_t g_symbol_count = 8;
+
 std::vector<std::string> symbol_pool() {
-    return {"AAPL", "MSFT", "TSLA", "NVDA", "AMZN", "GOOGL", "META", "SPY"};
+    std::vector<std::string> pool = {"AAPL", "MSFT", "TSLA", "NVDA", "AMZN", "GOOGL", "META", "SPY"};
+    char buf[16];
+    for (std::size_t i = pool.size(); i < g_symbol_count; ++i) {
+        std::snprintf(buf, sizeof(buf), "S%04zu", i);
+        pool.emplace_back(buf);
+    }
+    pool.resize(std::max<std::size_t>(1, std::min(pool.size(), g_symbol_count)));
+    return pool;
 }
 
 // The 11 non-predicate columns the real NYSE trade fixture table has beyond the 4 predicate
@@ -454,6 +468,7 @@ int main(int argc, char** argv) {
     std::string record_shape = argc > 8 ? argv[8] : "narrow";
     std::string subs = argc > 9 ? argv[9] : "price";
     std::string input_mode = argc > 10 ? argv[10] : "core";
+    g_symbol_count = argc > 11 ? std::stoul(argv[11]) : 8;
 
     if (input_format != "arrow" && input_format != "msgpack") {
         std::fprintf(stderr, "unknown input_format '%s' (expected arrow|msgpack)\n",
@@ -581,10 +596,10 @@ int main(int argc, char** argv) {
 
     std::printf("K requested=%zu actual=%zu (rejected=%zu)  total_rows=%zu (%zu batches of %zu)  "
                 "worker_threads=%u  engine=%s  input_format=%s  publish=%s  record_shape=%s  "
-                "subs=%s  input=%s\n",
+                "subs=%s  input=%s  symbols=%zu\n",
                k, actual_k, rejected, total_rows, total_batches, kBatchSize, worker_threads,
                engine_name(engine), input_format.c_str(), publish.c_str(), record_shape.c_str(),
-               subs.c_str(), input_mode.c_str());
+               subs.c_str(), input_mode.c_str(), g_symbol_count);
 
     auto t0 = std::chrono::steady_clock::now();
     std::size_t enqueued = 0;
