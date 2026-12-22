@@ -254,7 +254,13 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
 
 int main(int argc, char* argv[]) {
     auto options = sidecar::build_cli_options();
-    auto result = options.parse(argc, argv);
+    cxxopts::ParseResult result;
+    try {
+        result = options.parse(argc, argv);
+    } catch (const cxxopts::exceptions::exception& e) {
+        std::cerr << "nats_sidecar: " << e.what() << " (see --help)" << std::endl;
+        return 1;
+    }
 
     if (result.count("help")) {
         std::cout << options.help() << std::endl;

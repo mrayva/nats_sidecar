@@ -59,6 +59,10 @@ public:
                                         const std::string& expression,
                                         const std::string& client_id);
 
+    // After a failed persist_lease(): whether the client's lease stands anyway - KV is known to
+    // hold it, or another write of it is still in flight. If not, drop the in-memory lease.
+    bool lease_held_or_pending(uint64_t subscription_id, const std::string& client_id) const;
+
     asio::awaitable<lease_delete_result> delete_lease(uint64_t subscription_id,
                                                       const std::string& client_id);
 
@@ -164,6 +168,8 @@ private:
     struct tracked_lease {
         std::chrono::system_clock::time_point expiry;
         uint64_t write_seq = 0;
+        bool in_kv = false;    // KV confirmed it (written or read), and no delete since
+        int pending_puts = 0;  // persist_lease() calls awaiting KV's answer
     };
     std::unordered_map<std::string, tracked_lease> m_leases;
     uint64_t m_next_write_seq = 0;

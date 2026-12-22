@@ -780,8 +780,8 @@ All three fields are optional - an empty request body lists every active subscri
   self-service use case (a client reconciling its own held subscriptions after a restart, without
   needing to remember every id itself).
 - `offset`/`limit` paginate the (optionally filtered) result set. `limit` defaults to 500, capped
-  at 5000 server-side regardless of what's requested, to bound worst-case reply size against
-  NATS's own max-payload limit without the caller needing to know that constraint exists.
+  at 5000 server-side regardless of what's requested. A page can hold fewer than `limit` even when
+  more follow: it is shortened until the reply fits the NATS server's max-payload limit.
 
 Response:
 
@@ -797,7 +797,7 @@ Response:
 ```
 
 `total_matching` is the filtered-but-unpaginated count, so a caller knows whether more pages exist
-(request the next page with `offset` = this response's own `offset` + `returned`); `returned` is
+(while `offset` + `returned` is less than it, request the next page with that sum as `offset`); `returned` is
 just `subscriptions.length` in this specific reply.
 
 Deliberately **not** included: the raw list of client ids holding each lease - only a count.

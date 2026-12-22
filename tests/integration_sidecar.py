@@ -218,6 +218,18 @@ def check_refused_startup_exits_nonzero(nats_server: Path, sidecar_bin: Path, co
                 stop_process(server, "nats-server")
 
 
+def check_bad_command_lines(sidecar_bin: Path, config: Path) -> None:
+    """A bad flag or value must be reported with status 1, not abort the process."""
+    for args, expected in (
+        (["--no-such-flag"], "no-such-flag"),
+        (["--port", "notanumber"], "notanumber"),
+        (["-c", str(config), "--stats-interval", "0"], "stats_interval_seconds"),
+    ):
+        done = subprocess.run([str(sidecar_bin), *args], capture_output=True, text=True, timeout=30)
+        if done.returncode != 1 or expected not in done.stdout + done.stderr:
+            raise AssertionError(f"{args}: status {done.returncode}\n{done.stdout}{done.stderr}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nats-server", required=True, type=Path)
@@ -225,6 +237,7 @@ def main() -> None:
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
 
+    check_bad_command_lines(args.sidecar, args.config)
     check_refused_startup_exits_nonzero(args.nats_server, args.sidecar, args.config)
 
     port = free_port()

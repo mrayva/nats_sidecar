@@ -1603,3 +1603,180 @@ TEST(sidecar_lifecycle, leases_missed_during_startup_or_a_disconnect_are_loaded_
     ioc.restart();
     ioc.run_for(std::chrono::milliseconds(20)); // lets the background loops return
 }
+
+// --- Overlapping subscribe requests for one lease, and replies that couldn't be sent ---
+namespace {
+struct control_request_test : ::testing::Test {
+    using access = sidecar::sidecar_engine_test_access;
+    asio::io_context ioc{1};
+    sidecar::sidecar_engine engine{ioc, sample_config(), make_log()};
+    std::shared_ptr<sidecar_test::fake_connection> conn =
+        std::make_shared<sidecar_test::fake_connection>();
+    std::map<std::string, std::string> replies; // by reply subject
+    std::size_t max_payload = 1024 * 1024;
+
+    control_request_test() {
+        access::inject_dependencies(engine, conn);
+        conn->on_publish = [this](std::string_view subject, std::span<const char> payload)
+            -> asio::awaitable<nats_asio::status> {
+            if (payload.size() > max_payload) {
+                co_return nats_asio::status(nats_asio::error_code::message_too_large);
+            }
+            replies[std::string(subject)].assign(payload.data(), payload.size());
+            co_return nats_asio::status{};
+        };
+    }
+    asio::awaitable<void> subscribe(std::string reply_to,
+                                    std::string expression = "temperature > 30.0") {
+        auto payload = json_payload({{"expression", expression}, {"client_id", "client-1"}});
+        co_await access::on_subscribe_request(engine, std::move(reply_to), std::move(payload));
+    }
+    nlohmann::json reply(const std::string& subject) {
+        auto it = replies.find(subject);
+        return it == replies.end() ? nlohmann::json("no reply") : nlohmann::json::parse(it->second);
+    }
+    nlohmann::json list(const nlohmann::json& request) {
+        replies.erase("list");
+        EXPECT_TRUE(run_void_to_completion(ioc, access::on_list_subscriptions_request(
+            engine, std::string("list"), json_payload(request))));
+        return reply("list");
+    }
+    std::size_t active() { return access::sub_mgr(engine).active_count(); }
+};
+} // namespace
+
+// The first request's lease write fails, but by the time it hears so a second one has succeeded.
+TEST_F(control_request_test, a_failed_lease_write_keeps_a_lease_an_overlapping_request_wrote) {
+    int puts = 0;
+    conn->fail_kv_put = [&](std::string_view, std::string_view key) {
+        return key == "1.client-1" && ++puts == 1;
+    };
+    bool overlapped = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view key)
+        -> asio::awaitable<void> {
+        if (op != "put" || key != "1.client-1" || overlapped) co_return;
+        overlapped = true;
+        co_await subscribe("second");
+    };
+    ASSERT_TRUE(run_void_to_completion(ioc, subscribe("first")));
+    ASSERT_TRUE(overlapped);
+    EXPECT_TRUE(reply("first").contains("error"));
+    EXPECT_FALSE(reply("second").contains("error")) << replies["second"];
+    EXPECT_EQ(active(), 1u);
+}
+
+// Both requests start while the expression is new here, and the one that ends last fails.
+TEST_F(control_request_test, a_failed_lease_write_keeps_a_lease_written_while_resolving_the_id) {
+    bool overlapped = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view bucket, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "put" || bucket != sample_config().registry_bucket || overlapped) co_return;
+        overlapped = true;
+        co_await subscribe("second");
+        conn->fail_kv_put = [](std::string_view, std::string_view key) {
+            return key == "1.client-1";
+        };
+    };
+    ASSERT_TRUE(run_void_to_completion(ioc, subscribe("first")));
+    ASSERT_TRUE(overlapped);
+    EXPECT_TRUE(reply("first").contains("error"));
+    EXPECT_FALSE(reply("second").contains("error")) << replies["second"];
+    EXPECT_EQ(active(), 1u);
+}
+
+// The second request fails while the first is still in flight: whoever ends last decides.
+TEST_F(control_request_test, overlapping_requests_drop_the_lease_only_if_all_of_them_fail) {
+    for (const bool first_fails : {false, true}) {
+        const std::string expression = first_fails ? "temperature > 2.5" : "temperature > 1.5";
+        int puts = 0;
+        conn->fail_kv_put = [&](std::string_view bucket, std::string_view) {
+            return bucket == sample_config().lease_bucket && (++puts == 2 || first_fails);
+        };
+        bool overlapped = false;
+        conn->before_kv_reply = [&](std::string_view op, std::string_view bucket, std::string_view)
+            -> asio::awaitable<void> {
+            if (op != "put" || bucket != sample_config().lease_bucket || overlapped) co_return;
+            overlapped = true;
+            co_await subscribe("second", expression);
+        };
+        const auto before = active();
+        ASSERT_TRUE(run_void_to_completion(ioc, subscribe("first", expression)));
+        ASSERT_TRUE(overlapped);
+        EXPECT_TRUE(reply("second").contains("error"));
+        EXPECT_EQ(reply("first").contains("error"), first_fails);
+        EXPECT_EQ(active() - before, first_fails ? 0u : 1u);
+    }
+}
+
+// A lease KV no longer holds is not "already held": the write failing after an unsubscribe drops it.
+TEST_F(control_request_test, a_failed_lease_write_after_a_delete_drops_the_lease) {
+    ASSERT_TRUE(run_void_to_completion(ioc, subscribe("first")));
+    ASSERT_EQ(active(), 1u);
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "delete") co_return;
+        conn->fail_kv_put = [](std::string_view, std::string_view) { return true; };
+        co_await subscribe("second");
+    };
+    ASSERT_TRUE(run_void_to_completion(ioc, access::on_unsubscribe_request(
+        engine, std::string("unsub"), json_payload({{"id", 1}, {"client_id", "client-1"}}))));
+    EXPECT_TRUE(reply("second").contains("error"));
+    EXPECT_EQ(active(), 0u);
+}
+
+TEST_F(control_request_test, a_failed_delete_leaves_the_lease_held) {
+    ASSERT_TRUE(run_void_to_completion(ioc, subscribe("first")));
+    conn->fail_kv_delete = [](std::string_view, std::string_view) { return true; };
+    ASSERT_TRUE(run_void_to_completion(ioc, access::on_unsubscribe_request(
+        engine, std::string("unsub"), json_payload({{"id", 1}, {"client_id", "client-1"}}))));
+    conn->fail_kv_put = [](std::string_view, std::string_view) { return true; };
+    ASSERT_TRUE(run_void_to_completion(ioc, subscribe("second")));
+    EXPECT_TRUE(reply("second").contains("error"));
+    EXPECT_EQ(active(), 1u);
+}
+
+TEST_F(control_request_test, invalid_utf8_gets_an_error_reply_from_every_handler) {
+    const std::string bad = "{\"expression\": \"\xff\", \"client_id\": \"c\", \"id\": 1}";
+    const std::vector<char> payload(bad.begin(), bad.end());
+    ASSERT_TRUE(run_void_to_completion(
+        ioc, access::on_subscribe_request(engine, std::string("sub"), payload)));
+    ASSERT_TRUE(run_void_to_completion(
+        ioc, access::on_unsubscribe_request(engine, std::string("unsub"), payload)));
+    ASSERT_TRUE(run_void_to_completion(
+        ioc, access::on_list_subscriptions_request(engine, std::string("list"), payload)));
+    for (const char* subject : {"sub", "unsub", "list"}) {
+        EXPECT_TRUE(reply(subject).contains("error")) << subject << ": " << replies[subject];
+    }
+}
+
+TEST_F(control_request_test, a_list_page_too_large_for_the_server_is_shortened) {
+    constexpr int kSubs = 40;
+    for (int i = 0; i < kSubs; ++i) {
+        // From ~20 to ~1000 bytes each.
+        std::string expression = "temperature > " + std::to_string(i) + ".5";
+        for (int j = 0; j < i; ++j) expression += " or temperature = 1.5";
+        ASSERT_TRUE(run_void_to_completion(ioc, subscribe("sub", expression)));
+    }
+    max_payload = 4096;
+    std::set<uint64_t> seen;
+    std::size_t offset = 0;
+    int pages = 0;
+    for (; offset < kSubs && pages < 100; ++pages) {
+        auto page = list({{"offset", offset}});
+        ASSERT_TRUE(page.contains("returned")) << page;
+        ASSERT_GT(page["returned"].get<std::size_t>(), 0u);
+        EXPECT_EQ(page["subscriptions"].size(), page["returned"].get<std::size_t>());
+        EXPECT_EQ(page["total_matching"].get<int>(), kSubs);
+        for (auto& s : page["subscriptions"]) EXPECT_TRUE(seen.insert(s["id"].get<uint64_t>()).second);
+        offset += page["returned"].get<std::size_t>();
+    }
+    EXPECT_GT(pages, 1);
+    EXPECT_EQ(seen.size(), static_cast<std::size_t>(kSubs));
+
+    max_payload = 200; // not even one of the large ones fits
+    auto page = list({{"offset", kSubs - 1}});
+    ASSERT_TRUE(page.contains("error")) << page;
+    EXPECT_NE(page["error"].get<std::string>().find("too large"), std::string::npos);
+    max_payload = 1024 * 1024;
+    EXPECT_EQ(list({{"offset", kSubs + 5}})["returned"].get<int>(), 0);
+}

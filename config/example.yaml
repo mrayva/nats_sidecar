@@ -110,7 +110,7 @@ attributes:
     type: string_list
 
 # Operational
-stats_interval_seconds: 10
+stats_interval_seconds: 10        # at least 1
 log_level: info
 
 # HTTP health endpoint: GET /healthz (503 once NATS has been unreachable for

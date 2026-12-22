@@ -1,6 +1,7 @@
 #include "lease_manager.hpp"
 #include <algorithm>
 #include <charconv>
+#include <utility>
 #include <asio/this_coro.hpp>
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
@@ -240,10 +241,15 @@ asio::awaitable<bool> lease_manager::persist_lease(
     // its reply has been overtaken (see m_leases). Tracked even if the put then fails: the next
     // reconcile pass resolves an untracked-in-KV lease the normal way.
     begin_write(key);
+    ++m_leases[key].pending_puts;
     auto revision_result = co_await m_conn->kv_put(
         m_bucket, key, std::span<const char>(value.data(), value.size()),
         std::chrono::seconds(5));
     auto& [revision, status] = revision_result;
+    // The entry may have been dropped, and even recreated, by a delete_lease() meanwhile.
+    if (auto it = m_leases.find(key); it != m_leases.end() && it->second.pending_puts > 0) {
+        --it->second.pending_puts;
+    }
     if (status.failed()) {
         m_log->error("lease_manager: failed to persist lease '{}': {}",
                      key, status.error());
@@ -256,14 +262,23 @@ asio::awaitable<bool> lease_manager::persist_lease(
     m_log->debug("lease_manager: persisted lease '{}' at revision {}", key, revision);
     // operator[]: a delete_lease() that completed during the put may have dropped the entry -
     // the put still landed after it, so the lease is live and tracked again.
-    m_leases[key].expiry = std::chrono::system_clock::now() + std::chrono::seconds(m_ttl_seconds);
+    auto& lease = m_leases[key];
+    lease.expiry = std::chrono::system_clock::now() + std::chrono::seconds(m_ttl_seconds);
+    lease.in_kv = true;
     co_return true;
+}
+
+bool lease_manager::lease_held_or_pending(uint64_t subscription_id,
+                                          const std::string& client_id) const {
+    auto it = m_leases.find(make_lease_key(subscription_id, client_id));
+    return it != m_leases.end() && (it->second.in_kv || it->second.pending_puts > 0);
 }
 
 asio::awaitable<lease_delete_result> lease_manager::delete_lease(
     uint64_t subscription_id, const std::string& client_id) {
     const std::string key = make_lease_key(subscription_id, client_id);
     const uint64_t seq = begin_write(key);
+    const bool was_in_kv = std::exchange(m_leases[key].in_kv, false);
     auto revision_result2 = co_await m_conn->kv_delete(
         m_bucket, key, std::chrono::seconds(5));
     auto& [revision, status] = revision_result2;
@@ -292,10 +307,12 @@ asio::awaitable<lease_delete_result> lease_manager::delete_lease(
         }
         m_log->error("lease_manager: failed to delete lease '{}': {}",
                      key, status.error());
+        if (was_in_kv) m_leases[key].in_kv = true;
         co_return lease_delete_result::failed;
     }
     if (revision == 0) {
         m_log->error("lease_manager: deleted lease '{}' without a revision", key);
+        if (was_in_kv) m_leases[key].in_kv = true;
         co_return lease_delete_result::failed;
     }
     if (superseded()) {
@@ -350,7 +367,9 @@ std::size_t lease_manager::apply_restores(std::span<const restore_request> reque
         }
         const auto created = p.created == std::chrono::system_clock::time_point{}
             ? std::chrono::system_clock::now() : p.created;
-        m_leases[p.key].expiry = created + std::chrono::seconds(m_ttl_seconds);
+        auto& lease = m_leases[p.key];
+        lease.expiry = created + std::chrono::seconds(m_ttl_seconds);
+        lease.in_kv = true;
         ++restored;
     }
     return restored;
@@ -500,7 +519,9 @@ asio::awaitable<void> lease_manager::reconcile_once() {
             if (i < tracked) {
                 const auto created = entry.created == std::chrono::system_clock::time_point{}
                     ? std::chrono::system_clock::now() : entry.created;
-                m_leases.find(key)->second.expiry = created + std::chrono::seconds(m_ttl_seconds);
+                auto& lease = m_leases.find(key)->second;
+                lease.expiry = created + std::chrono::seconds(m_ttl_seconds);
+                lease.in_kv = true;
                 // Tracked but not held: this instance's own write failed, so it dropped the
                 // subscription, but another instance's write of the same lease succeeded.
                 if (m_sub_mgr.holds_lease(subscription_id, client_id)) return;

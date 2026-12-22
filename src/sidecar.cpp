@@ -6,8 +6,27 @@
 #include <asio/use_awaitable.hpp>
 #include <algorithm>
 #include <charconv>
+#include <fmt/format.h>
+#include <string_view>
+#include <utility>
 
 namespace sidecar {
+
+namespace {
+
+// {"error": prefix + what}. The message can quote the client's own bytes, and dump() throws on
+// invalid UTF-8 by default - from inside a catch block, so the client got no reply at all.
+std::string error_reply(std::string_view prefix, std::string_view what) {
+    return nlohmann::json({{"error", std::string(prefix) + std::string(what)}})
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+bool too_large(const nats_asio::status& s) {
+    return s.failed() && (s.code() == nats_asio::error_code::message_too_large ||
+                          s.code() == nats_asio::error_code::payload_too_large);
+}
+
+} // namespace
 
 sidecar_engine::sidecar_engine(asio::io_context& ioc, const config& cfg,
                                std::shared_ptr<spdlog::logger> log,
@@ -641,13 +660,6 @@ asio::awaitable<void> sidecar_engine::on_subscribe_request(
         std::string expression = req.at("expression").get<std::string>();
         std::string client_id = req.at("client_id").get<std::string>();
 
-        bool already_held = false;
-        if (auto existing_id = m_sub_mgr.find_by_expression(expression)) {
-            if (auto existing = m_sub_mgr.get_subscription(*existing_id)) {
-                already_held = existing->lease_holders.contains(client_id);
-            }
-        }
-
         // Every instance in a fleet must converge on the same subscription
         // id/output topic for a given expression, since data messages are
         // load-balanced across instances behind a shared queue group. If
@@ -685,7 +697,11 @@ asio::awaitable<void> sidecar_engine::on_subscribe_request(
             sub_id = id;
         }
         if (!co_await m_lease_mgr->persist_lease(sub_id, expression, client_id)) {
-            if (!already_held) m_sub_mgr.remove_lease(sub_id, client_id);
+            // Not if it is held anyway: this was a renewal, or the same client's overlapping
+            // request (a retry, say) wrote the lease or is about to.
+            if (!m_lease_mgr->lease_held_or_pending(sub_id, client_id)) {
+                m_sub_mgr.remove_lease(sub_id, client_id);
+            }
             throw std::runtime_error("failed to create or refresh lease");
         }
 
@@ -717,9 +733,9 @@ asio::awaitable<void> sidecar_engine::on_subscribe_request(
         reply_str = reply.dump();
 
     } catch (const matching_engine_error& e) {
-        reply_str = nlohmann::json({{"error", std::string("Invalid expression: ") + e.what()}}).dump();
+        reply_str = error_reply("Invalid expression: ", e.what());
     } catch (const std::exception& e) {
-        reply_str = nlohmann::json({{"error", std::string("Bad request: ") + e.what()}}).dump();
+        reply_str = error_reply("Bad request: ", e.what());
     }
 
     auto s = co_await m_conn->publish(
@@ -767,7 +783,7 @@ asio::awaitable<void> sidecar_engine::on_unsubscribe_request(
         reply_str = nlohmann::json({{"id", sub_id}, {"removed", fully_removed}}).dump();
 
     } catch (const std::exception& e) {
-        reply_str = nlohmann::json({{"error", std::string("Bad request: ") + e.what()}}).dump();
+        reply_str = error_reply("Bad request: ", e.what());
     }
 
     if (!reply_subject.empty()) {
@@ -883,16 +899,35 @@ asio::awaitable<void> sidecar_engine::on_list_subscriptions_request(
         co_return;
     }
 
-    // Defaults/cap chosen to bound worst-case reply size against NATS's own max-payload limit
-    // without the caller needing to know that constraint exists - see config::
-    // list_subscriptions_subject's own comment and the README's "List subscriptions" section.
+    // Bounds the work per request. The reply also has to fit the server's max_payload, which the
+    // loop below sees to.
     constexpr std::size_t kDefaultLimit = 500;
     constexpr std::size_t kMaxLimit = 5000;
+
+    std::vector<subscription_summary> matching;
+    std::size_t offset = 0;
+    std::size_t count = 0;
+    auto build_page = [&] {
+        nlohmann::json subs = nlohmann::json::array();
+        for (std::size_t i = offset; i < offset + count; ++i) {
+            const auto& s = matching[i];
+            subs.push_back({
+                {"id", s.id},
+                {"expression", s.expression},
+                {"lease_holder_count", s.lease_holder_count}
+            });
+        }
+        return nlohmann::json({
+            {"subscriptions", std::move(subs)},
+            {"total_matching", matching.size()},
+            {"offset", offset},
+            {"returned", count}
+        }).dump();
+    };
 
     std::string reply_str;
     try {
         std::optional<std::string> client_id_filter;
-        std::size_t offset = 0;
         std::size_t limit = kDefaultLimit;
 
         // Request body is entirely optional - an empty payload means "list everything, first
@@ -904,34 +939,30 @@ asio::awaitable<void> sidecar_engine::on_list_subscriptions_request(
             if (req.contains("limit")) limit = std::min(req.at("limit").get<std::size_t>(), kMaxLimit);
         }
 
-        auto matching = m_sub_mgr.list_subscriptions(client_id_filter);
-        std::size_t total_matching = matching.size();
-
-        nlohmann::json subs = nlohmann::json::array();
-        for (std::size_t i = offset; i < matching.size() && subs.size() < limit; ++i) {
-            const auto& s = matching[i];
-            subs.push_back({
-                {"id", s.id},
-                {"expression", s.expression},
-                {"lease_holder_count", s.lease_holder_count}
-            });
-        }
-
-        nlohmann::json reply = {
-            {"subscriptions", subs},
-            {"total_matching", total_matching},
-            {"offset", offset},
-            {"returned", subs.size()}
-        };
-        reply_str = reply.dump();
+        matching = m_sub_mgr.list_subscriptions(client_id_filter);
+        if (offset < matching.size()) count = std::min(limit, matching.size() - offset);
+        reply_str = build_page();
     } catch (const std::exception& e) {
-        reply_str = nlohmann::json({{"error", std::string("Bad request: ") + e.what()}}).dump();
+        count = 0;
+        reply_str = error_reply("Bad request: ", e.what());
     }
 
     auto s = co_await m_conn->publish(
-        *reply_to,
-        std::span<const char>(reply_str.data(), reply_str.size()),
-        std::nullopt);
+        *reply_to, std::span<const char>(reply_str.data(), reply_str.size()), std::nullopt);
+    // Expressions vary from bytes to kilobytes, so a page can exceed max_payload: return a shorter
+    // one. The client sees offset + returned < total_matching and asks for the rest.
+    while (too_large(s) && count > 0) {
+        if (count > 1) {
+            count /= 2;
+            reply_str = build_page();
+        } else {
+            reply_str = error_reply("", fmt::format(
+                "subscription {} (at offset {}) is too large to list", matching[offset].id, offset));
+            count = 0;
+        }
+        s = co_await m_conn->publish(
+            *reply_to, std::span<const char>(reply_str.data(), reply_str.size()), std::nullopt);
+    }
 
     if (s.failed()) {
         m_log->error("Failed to reply to list-subscriptions request: {}", s.error());

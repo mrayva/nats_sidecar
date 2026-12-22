@@ -729,3 +729,17 @@ TEST(cli, finalize_and_validate_config_checks_the_updates_prefix_only_when_enabl
     EXPECT_NE(err->find("output_updates_prefix"), std::string::npos) << *err;
     EXPECT_FALSE(validate_subjects({"in.>"}, "out", "upd.rows").has_value());
 }
+
+TEST(cli, finalize_and_validate_config_rejects_a_stats_interval_below_one_second) {
+    // 0 made the stats loop spin, writing the stats line as fast as it could.
+    for (int seconds : {0, -5, 1}) {
+        sidecar::config cfg;
+        cfg.input_subjects = {"sensor.data"};
+        cfg.format = sidecar::binary_format::msgpack;
+        cfg.attributes = {{"temperature", sidecar::attribute_type::float_val}};
+        cfg.stats_interval_seconds = seconds;
+        auto err = sidecar::finalize_and_validate_config(cfg);
+        ASSERT_EQ(err.has_value(), seconds < 1) << seconds;
+        if (err) EXPECT_NE(err->find("stats_interval_seconds"), std::string::npos) << *err;
+    }
+}

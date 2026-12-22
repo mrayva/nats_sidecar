@@ -149,10 +149,10 @@ public:
     // The real server keeps listing a deleted key until max_age removes its marker.
     bool list_deleted_keys = false;
 
-    // Awaited by kv_get/kv_delete AFTER the server-side outcome is decided (the store has been
+    // Awaited by kv_get/kv_delete/kv_put AFTER the server-side outcome is decided (the store has been
     // read, or the delete applied) and BEFORE that reply is delivered - the window in which a
     // real reply is in flight and the single I/O thread runs other handlers. Lets a test
-    // interleave a concurrent request exactly there. `op` is "get" or "delete".
+    // interleave a concurrent request exactly there. `op` is "get", "delete" or "put".
     std::function<asio::awaitable<void>(std::string_view op, std::string_view bucket,
                                         std::string_view key)> before_kv_reply;
 
@@ -302,6 +302,10 @@ public:
         std::string_view bucket, std::string_view key, std::span<const char> value,
         std::chrono::milliseconds) override {
         if (fail_kv_put && fail_kv_put(bucket, key)) {
+            if (before_kv_reply) {
+                auto hook = before_kv_reply;
+                co_await hook("put", bucket, key);
+            }
             co_return std::pair<uint64_t, nats_asio::status>{
                 0, nats_asio::status(nats_asio::error_code::operation_failed)};
         }
@@ -312,6 +316,10 @@ public:
         rec.op = nats_asio::kv_entry::operation::put;
         auto revision = rec.revision;
         kv_store[kv_key(bucket, key)] = std::move(rec);
+        if (before_kv_reply) {
+            auto hook = before_kv_reply;
+            co_await hook("put", bucket, key);
+        }
         co_return std::pair<uint64_t, nats_asio::status>{revision, nats_asio::status{}};
     }
 

@@ -354,6 +354,10 @@ std::optional<std::string> finalize_and_validate_config(config& cfg) {
         cfg.publish_max_inflight_bytes == 0) {
         return "Lease TTL and all queue/publication limits must be greater than zero";
     }
+    if (cfg.stats_interval_seconds < 1) {
+        return fmt::format("stats_interval_seconds must be at least 1 (got {})",
+                           cfg.stats_interval_seconds);
+    }
     if (cfg.health_port < 0 || cfg.health_port > 65535) {
         return fmt::format("health_port must be between 0 (off) and 65535 (got {})",
                            cfg.health_port);
