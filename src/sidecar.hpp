@@ -34,6 +34,10 @@ public:
     // Sets up subscriptions (input + control) and starts the lease manager.
     asio::awaitable<void> start(nats_asio::iconnection_sptr conn);
 
+    // Called every time the NATS connection is established, the first time included (before
+    // start()). Subscribe requests broadcast while it was down were missed: look for their leases.
+    void on_connected();
+
     // Stop the worker pool. Called during shutdown before ioc cleanup.
     void stop_workers();
 

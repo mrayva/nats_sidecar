@@ -143,6 +143,9 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     m_unsubscribe_sub = std::move(unsub_ctrl);
     m_log->info("Listening for unsubscribe requests on '{}'", m_cfg.unsubscribe_subject);
 
+    // Requests broadcast between reading the leases above and these two subscriptions were missed.
+    m_lease_mgr->reconcile_soon();
+
     // Subscribe to on-demand stats-request subject (request/reply)
     auto stats_ctrl_result = co_await m_conn->subscribe(
         m_cfg.stats_request_subject,
@@ -204,6 +207,10 @@ asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
 
     m_log->info("Sidecar engine started (format={}, {} attributes, output={}.<ID>)",
                static_cast<int>(m_cfg.format), m_cfg.attributes.size(), m_cfg.output_prefix);
+}
+
+void sidecar_engine::on_connected() {
+    if (m_lease_mgr) m_lease_mgr->reconcile_soon();
 }
 
 void sidecar_engine::stop_workers() {

@@ -62,6 +62,11 @@ public:
     asio::awaitable<lease_delete_result> delete_lease(uint64_t subscription_id,
                                                       const std::string& client_id);
 
+    // Run a reconciliation pass now instead of at the next check interval (if one is running,
+    // right after it). For when a subscribe request may just have been missed: after connecting,
+    // or once the control subjects are subscribed. Until start() it is only noted.
+    void reconcile_soon();
+
     void stop();
 
     // Build a lease key from subscription ID and client ID
@@ -170,6 +175,13 @@ private:
     // is what keeps the pass from loading a lease again from a reply that predates the unsubscribe.
     std::unordered_set<std::string> m_written_this_pass;
     bool m_reconciling = false;
+
+    bool m_reconcile_requested = false;
+    // Set by reconcile_once() if KV didn't answer for the listing or some lease. The next pass
+    // then comes after m_reconcile_retry_delay (doubled each time, up to the check interval):
+    // JetStream may need a moment after the server restart that made the sidecar reconnect.
+    bool m_pass_incomplete = false;
+    std::chrono::milliseconds m_reconcile_retry_delay{1000};
 
     // Records that couldn't be loaded, by key, with the revision seen: not parsed (or logged)
     // again on every pass unless the lease is written again.

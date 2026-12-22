@@ -435,6 +435,7 @@ asio::awaitable<bool> lease_manager::restore_leases() {
 asio::awaitable<void> lease_manager::reconcile_once() {
     m_written_this_pass.clear();
     m_reconciling = true;
+    m_pass_incomplete = false;
 
     // One kv_get per lease rather than only a listing of the bucket: a lease deleted by an
     // unsubscribe this instance missed (control requests are core NATS, broadcast to the fleet)
@@ -455,6 +456,7 @@ asio::awaitable<void> lease_manager::reconcile_once() {
     auto listed_result = co_await list_lease_keys();
     auto& [listed, listed_status] = listed_result;
     if (listed_status.failed()) {
+        m_pass_incomplete = true;
         m_log->warn("lease_manager: failed to list leases, checking only known ones: {}",
                     listed_status.error());
     } else {
@@ -517,6 +519,7 @@ asio::awaitable<void> lease_manager::reconcile_once() {
             return;
         }
         if (status.code() != nats_asio::error_code::key_not_found) {
+            m_pass_incomplete = true;
             m_log->warn("lease_manager: failed to reconcile lease '{}': {}",
                         key, status.error());
             return;
@@ -577,23 +580,42 @@ asio::awaitable<void> lease_manager::yield_to_io() {
 }
 
 asio::awaitable<void> lease_manager::cleanup_loop() {
+    const std::chrono::milliseconds interval = std::chrono::seconds(m_check_interval_seconds);
+    auto retry_delay = m_reconcile_retry_delay;
+    auto wait = interval;
     while (!m_stopping.load(std::memory_order_acquire)) {
-        m_cleanup_timer->expires_after(
-            std::chrono::seconds(m_check_interval_seconds));
-        std::error_code ec;
-        co_await m_cleanup_timer->async_wait(
-            asio::redirect_error(asio::use_awaitable, ec));
-        if (m_stopping.load(std::memory_order_acquire) ||
-            ec == asio::error::operation_aborted) {
-            co_return;
+        if (!m_reconcile_requested) {
+            m_cleanup_timer->expires_after(wait);
+            std::error_code ec;
+            co_await m_cleanup_timer->async_wait(
+                asio::redirect_error(asio::use_awaitable, ec));
+            if (m_stopping.load(std::memory_order_acquire)) co_return;
+            if (ec && ec != asio::error::operation_aborted) {
+                m_log->warn("lease_manager: cleanup timer failed: {}", ec.message());
+                continue;
+            }
         }
-        if (ec) {
-            m_log->warn("lease_manager: cleanup timer failed: {}", ec.message());
+        m_reconcile_requested = false;
+
+        // Nothing can be read while disconnected; reconnecting requests a pass.
+        if (!m_conn->is_connected()) {
+            wait = interval;
             continue;
         }
-
         co_await reconcile_once();
+        if (m_pass_incomplete) {
+            wait = std::min(retry_delay, interval);
+            retry_delay = std::min(retry_delay * 2, interval);
+        } else {
+            wait = interval;
+            retry_delay = m_reconcile_retry_delay;
+        }
     }
+}
+
+void lease_manager::reconcile_soon() {
+    m_reconcile_requested = true;
+    if (m_cleanup_timer) m_cleanup_timer->cancel(); // wakes cleanup_loop()
 }
 
 void lease_manager::stop() {

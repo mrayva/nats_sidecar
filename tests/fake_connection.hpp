@@ -163,7 +163,8 @@ public:
     // --- iconnection ---
     void start(const nats_asio::connect_config&) override {}
     void stop() noexcept override {}
-    bool is_connected() noexcept override { return true; }
+    bool connected = true;
+    bool is_connected() noexcept override { return connected; }
     const nats_asio::connection_stats& stats() const noexcept override { return m_stats; }
 
     asio::awaitable<nats_asio::status> drain(std::chrono::milliseconds) override {

@@ -1550,3 +1550,56 @@ TEST(sidecar_engine, mixed_js_and_core_connections_share_matching_tree_and_only_
         ioc, [&] { return !js_sub->acked_stream_seqs.empty(); }, std::chrono::seconds(2)));
     EXPECT_EQ(js_sub->acked_stream_seqs, (std::vector<uint64_t>{99}));
 }
+
+// Subscribe requests broadcast while an instance is starting (after it read the leases, before it
+// listens) or disconnected never reach it. It must look for their leases right away, not a whole
+// lease_check_interval_seconds (60 s here) later.
+TEST(sidecar_lifecycle, leases_missed_during_startup_or_a_disconnect_are_loaded_promptly) {
+    asio::io_context ioc(1);
+    const auto cfg = sample_config();
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    conn->on_request = [](std::string_view subject, std::span<const char>, std::chrono::milliseconds)
+        -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+        const bool create = subject.find(".CREATE.") != std::string_view::npos;
+        co_return std::pair{create ? json_message(nlohmann::json::object())
+                                   : json_message({{"error", {{"code", 404}}}}),
+                            nats_asio::status{}};
+    };
+    auto subscribe_elsewhere = [&](int id, const std::string& expression) {
+        const auto record = json_payload({{"version", 1}, {"subscription_id", id},
+                                          {"client_id", "c"}, {"expression", expression}});
+        sidecar_test::fake_connection::kv_record entry;
+        entry.value = record;
+        entry.revision = conn->next_revision++;
+        entry.created = std::chrono::system_clock::now();
+        conn->kv_store[sidecar_test::fake_connection::kv_key(
+            cfg.lease_bucket, std::to_string(id) + ".c")] = entry;
+    };
+    conn->on_subscribe = [&](std::string_view subject, nats_asio::on_message_cb,
+                             nats_asio::subscribe_options)
+        -> asio::awaitable<std::pair<nats_asio::isubscription_sptr, nats_asio::status>> {
+        if (subject == cfg.subscribe_subject) subscribe_elsewhere(1, "temperature > 1.5");
+        co_return std::pair<nats_asio::isubscription_sptr, nats_asio::status>{
+            std::make_shared<sidecar_test::fake_subscription>(), nats_asio::status{}};
+    };
+
+    sidecar::sidecar_engine engine(ioc, cfg, make_log());
+    engine.on_connected(); // before start(), as on the first connect
+    ASSERT_TRUE(run_void_to_completion(ioc, engine.start(conn)));
+    auto subscriptions = [&] {
+        return nlohmann::json::parse(engine.current_stats_json()).at("subscriptions").get<int>();
+    };
+    EXPECT_TRUE(sidecar_test::drive_until(ioc, [&] { return subscriptions() == 1; },
+                                          std::chrono::seconds(5)));
+
+    subscribe_elsewhere(2, "temperature > 2.5");
+    sidecar_test::drive_until(ioc, [] { return false; }, std::chrono::milliseconds(100));
+    EXPECT_EQ(subscriptions(), 1);
+    engine.on_connected();
+    EXPECT_TRUE(sidecar_test::drive_until(ioc, [&] { return subscriptions() == 2; },
+                                          std::chrono::seconds(5)));
+
+    engine.stop_workers();
+    ioc.restart();
+    ioc.run_for(std::chrono::milliseconds(20)); // lets the background loops return
+}

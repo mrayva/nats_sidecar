@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace sidecar {
@@ -32,6 +33,9 @@ struct lease_manager_test_access {
     }
     static void set_restore_retry_delay(lease_manager& lm, std::chrono::milliseconds d) {
         lm.m_restore_retry_delay = d;
+    }
+    static void set_reconcile_retry_delay(lease_manager& lm, std::chrono::milliseconds d) {
+        lm.m_reconcile_retry_delay = d;
     }
 };
 
@@ -747,4 +751,103 @@ TEST_F(missed_lease_test, restore_is_not_blocked_by_expired_deleted_or_unusable_
     ASSERT_TRUE(b.restore(ioc));
     EXPECT_EQ(b.subs.active_count(), 1u);
     EXPECT_TRUE(b.subs.holds_lease(id, "client-1"));
+}
+
+// --- reconcile_soon() ---
+//
+// The check interval is 60 s in all of these, so only a requested pass can explain a change.
+namespace {
+struct reconcile_soon_test : missed_lease_test {
+    reconcile_soon_test() {
+        conn->on_request = [](std::string_view, std::span<const char>, std::chrono::milliseconds)
+            -> asio::awaitable<std::pair<nats_asio::message, nats_asio::status>> {
+            co_return std::pair{
+                json_message({{"config", {{"max_age", 60'000'000'000ULL},
+                                          {"max_msgs_per_subject", 1},
+                                          {"subjects", {"$KV.leases.>"}}}}}),
+                nats_asio::status{}};
+        };
+        sidecar::lease_manager_test_access::set_reconcile_retry_delay(
+            b.leases, std::chrono::milliseconds(5));
+    }
+    bool start_b() { return run_to_completion<bool>(ioc, b.leases.start()); }
+    bool b_gets(uint64_t id, std::chrono::milliseconds within = std::chrono::seconds(5)) {
+        return sidecar_test::drive_until(
+            ioc, [&] { return b.subs.holds_lease(id, "client-1"); }, within);
+    }
+    void stop_b() {
+        b.leases.stop();
+        ioc.restart();
+        ioc.run_for(std::chrono::milliseconds(20)); // lets cleanup_loop() return
+    }
+};
+} // namespace
+
+TEST_F(reconcile_soon_test, a_pass_runs_only_when_asked_for_and_every_time) {
+    ASSERT_TRUE(start_b());
+    const auto first = subscribe_on_a(kExpr);
+    EXPECT_FALSE(b_gets(first, std::chrono::milliseconds(100)));
+    b.leases.reconcile_soon();
+    EXPECT_TRUE(b_gets(first));
+    const auto second = subscribe_on_a("temperature > 2.5");
+    EXPECT_FALSE(b_gets(second, std::chrono::milliseconds(100)));
+    b.leases.reconcile_soon();
+    EXPECT_TRUE(b_gets(second));
+    stop_b();
+}
+
+// The lease appears after the running pass listed the bucket: that pass can't see it.
+TEST_F(reconcile_soon_test, a_request_during_a_pass_runs_another_one) {
+    const auto first = subscribe_on_a(kExpr);
+    ASSERT_TRUE(start_b());
+    std::optional<uint64_t> second;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "get" || second) co_return;
+        second = a.subs.subscribe("temperature > 2.5", "client-1");
+        co_await a.leases.persist_lease(*second, "temperature > 2.5", "client-1");
+        b.leases.reconcile_soon();
+    };
+    b.leases.reconcile_soon();
+    ASSERT_TRUE(sidecar_test::drive_until(ioc, [&] { return second.has_value(); },
+                                          std::chrono::seconds(5)));
+    EXPECT_TRUE(b_gets(*second));
+    EXPECT_TRUE(b.subs.holds_lease(first, "client-1"));
+    stop_b();
+}
+
+TEST_F(reconcile_soon_test, a_pass_kv_did_not_answer_is_retried_soon) {
+    ASSERT_TRUE(start_b());
+    const auto id = subscribe_on_a(kExpr);
+    int listings = 0, reads = 0;
+    conn->kv_keys_status = [&] {
+        return ++listings <= 2 ? nats_asio::status(nats_asio::error_code::no_responders)
+                               : nats_asio::status{};
+    };
+    conn->kv_get_status = [&](std::string_view, std::string_view) {
+        return ++reads == 1 ? nats_asio::status(nats_asio::error_code::request_timeout)
+                            : nats_asio::status{};
+    };
+    b.leases.reconcile_soon();
+    EXPECT_TRUE(b_gets(id));
+    EXPECT_EQ(listings, 4);
+    // Complete now: no more retries.
+    sidecar_test::drive_until(ioc, [] { return false; }, std::chrono::milliseconds(100));
+    EXPECT_EQ(listings, 4);
+    stop_b();
+}
+
+TEST_F(reconcile_soon_test, nothing_is_read_while_disconnected) {
+    ASSERT_TRUE(start_b());
+    const auto id = subscribe_on_a(kExpr);
+    int listings = 0;
+    conn->kv_keys_status = [&] { ++listings; return nats_asio::status{}; };
+    conn->connected = false;
+    b.leases.reconcile_soon();
+    EXPECT_FALSE(b_gets(id, std::chrono::milliseconds(100)));
+    EXPECT_EQ(listings, 0);
+    conn->connected = true;
+    b.leases.reconcile_soon();
+    EXPECT_TRUE(b_gets(id));
+    stop_b();
 }

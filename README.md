@@ -701,10 +701,10 @@ lease can't be read at startup (a timeout, say), the read is retried a few times
 fails, rather than running without that subscription.
 
 Subscribe requests are core NATS messages, so an instance that is disconnected or still starting
-when one is broadcast misses it. The lease is in KV all the same: every
-`lease_check_interval_seconds`, each instance lists the bucket and loads the live leases it doesn't
-hold. Until then, messages the queue group hands to that instance are not matched against the
-missed subscription.
+when one is broadcast misses it. The lease is in KV all the same: right after startup, after every
+reconnect and every `lease_check_interval_seconds`, each instance lists the bucket and loads the
+live leases it doesn't hold. Until then, messages the queue group hands to that instance are not
+matched against the missed subscription.
 
 Both buckets, and the input and output streams, are created with `jetstream_replicas` replicas
 (default 1). With 1, each lives on a single server: in a JetStream cluster, losing that server

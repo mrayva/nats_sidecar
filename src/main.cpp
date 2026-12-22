@@ -153,6 +153,7 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     auto on_connected = [engine, console, nats_link](nats_asio::iconnection& c) -> asio::awaitable<void> {
         console->info("Connected to NATS at {}", c.connected_server());
         nats_link->connected(c.connected_server());
+        engine->on_connected();
         co_return;
     };
 
