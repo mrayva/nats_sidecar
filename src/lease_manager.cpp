@@ -95,6 +95,7 @@ uint64_t lease_manager::begin_write(const std::string& key) {
         it->second.expiry = std::chrono::system_clock::now() + std::chrono::seconds(m_ttl_seconds);
     }
     it->second.write_seq = ++m_next_write_seq;
+    if (m_reconciling) m_written_this_pass.insert(key);
     return it->second.write_seq;
 }
 
@@ -307,6 +308,54 @@ asio::awaitable<lease_delete_result> lease_manager::delete_lease(
     co_return lease_delete_result::deleted;
 }
 
+bool lease_manager::usable_lease_key(const std::string& key) {
+    uint64_t subscription_id = 0;
+    std::string client_id;
+    return parse_lease_key(key, subscription_id, client_id) &&
+           nats_asio::validate_kv_key(key).empty();
+}
+
+std::optional<restore_request> lease_manager::parse_record(const std::string& key,
+                                                           const nats_asio::kv_entry& entry) {
+    auto record = nlohmann::json::parse(
+        std::string_view(entry.value.data(), entry.value.size()));
+    if (record.value("deleted", false)) return std::nullopt;
+    uint64_t key_subscription_id = 0;
+    std::string key_client_id;
+    parse_lease_key(key, key_subscription_id, key_client_id);
+    restore_request request{record.at("subscription_id").get<uint64_t>(),
+                            record.at("expression").get<std::string>(),
+                            record.at("client_id").get<std::string>()};
+    if (record.at("version").get<int>() != 1 ||
+        request.subscription_id != key_subscription_id || request.client_id != key_client_id) {
+        throw std::runtime_error("record does not match its key");
+    }
+    return request;
+}
+
+void lease_manager::reject(const std::string& key, uint64_t revision, std::string_view why) {
+    m_rejected[key] = revision;
+    m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, why);
+}
+
+std::size_t lease_manager::apply_restores(std::span<const restore_request> requests,
+                                          std::span<const pending_restore> pending) {
+    std::size_t restored = 0;
+    const auto outcomes = m_sub_mgr.restore_batch(requests);
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        const auto& p = pending[i];
+        if (!outcomes[i].restored) {
+            reject(p.key, p.revision, outcomes[i].error);
+            continue;
+        }
+        const auto created = p.created == std::chrono::system_clock::time_point{}
+            ? std::chrono::system_clock::now() : p.created;
+        m_leases[p.key].expiry = created + std::chrono::seconds(m_ttl_seconds);
+        ++restored;
+    }
+    return restored;
+}
+
 asio::awaitable<bool> lease_manager::restore_leases() {
     auto keys_result = co_await list_lease_keys();
     auto& [keys, keys_status] = keys_result;
@@ -315,74 +364,68 @@ asio::awaitable<bool> lease_manager::restore_leases() {
         co_return false;
     }
 
-    std::vector<std::string> valid_keys;
-    valid_keys.reserve(keys.size());
+    std::vector<std::string> to_read;
+    to_read.reserve(keys.size());
     for (auto& key : keys) {
-        uint64_t key_subscription_id = 0;
-        std::string key_client_id;
-        if (!parse_lease_key(key, key_subscription_id, key_client_id)) {
+        if (!usable_lease_key(key)) {
             m_log->warn("lease_manager: ignoring invalid lease key '{}'", key);
             continue;
         }
-        valid_keys.push_back(std::move(key));
+        to_read.push_back(std::move(key));
     }
 
     // Parse and validate every record as its reply arrives, but apply them afterwards in
     // chunks (subscription_manager::restore_batch()) rather than one restore() per reply - see
     // kWriteChunk's own comment.
-    struct pending_restore {
-        std::size_t key_index;
-        std::chrono::system_clock::time_point created;
-    };
     std::vector<restore_request> requests;
     std::vector<pending_restore> pending;
-    co_await get_leases(valid_keys, [&](std::size_t i, nats_asio::kv_entry& entry,
-                                        const nats_asio::status& get_status) {
-        const std::string& key = valid_keys[i];
-        uint64_t key_subscription_id = 0;
-        std::string key_client_id;
-        parse_lease_key(key, key_subscription_id, key_client_id); // validated above
-        if (get_status.failed() || entry.op != nats_asio::kv_entry::operation::put) {
-            return; // It may have expired between the key scan and this get.
-        }
-
-        try {
-            auto record = nlohmann::json::parse(
-                std::string_view(entry.value.data(), entry.value.size()));
-            if (record.value("deleted", false)) return;
-            const auto version = record.at("version").get<int>();
-            auto subscription_id = record.at("subscription_id").get<uint64_t>();
-            auto client_id = record.at("client_id").get<std::string>();
-            auto expression = record.at("expression").get<std::string>();
-            if (version != 1 || subscription_id != key_subscription_id ||
-                client_id != key_client_id) {
-                throw std::runtime_error("record does not match its key");
+    auto delay = m_restore_retry_delay;
+    for (int attempt = 1; !to_read.empty(); ++attempt) {
+        std::vector<std::string> failed;
+        std::string error;
+        co_await get_leases(to_read, [&](std::size_t i, nats_asio::kv_entry& entry,
+                                         const nats_asio::status& status) {
+            const std::string& key = to_read[i];
+            if (status.failed()) {
+                // Not found: expired since the listing, or a delete marker. Anything else (a
+                // timeout, a dropped connection) says nothing about the lease - read it again.
+                if (status.code() != nats_asio::error_code::key_not_found) {
+                    failed.push_back(key);
+                    error = status.error();
+                }
+                return;
             }
-            requests.push_back({subscription_id, std::move(expression), std::move(client_id)});
-            pending.push_back({i, entry.created});
-        } catch (const std::exception& e) {
-            m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, e.what());
+            if (entry.op != nats_asio::kv_entry::operation::put) return;
+            try {
+                auto request = parse_record(key, entry);
+                if (!request) return;
+                requests.push_back(std::move(*request));
+                pending.push_back({key, entry.revision, entry.created});
+            } catch (const std::exception& e) {
+                reject(key, entry.revision, e.what());
+            }
+        });
+        if (failed.empty()) break;
+        if (attempt == kRestoreAttempts) {
+            // Starting without them would silently drop these subscriptions' matches.
+            m_log->error("lease_manager: failed to read {} lease(s) after {} attempts: {}",
+                         failed.size(), attempt, error);
+            co_return false;
         }
-    });
+        m_log->warn("lease_manager: failed to read {} lease(s), retrying: {}",
+                    failed.size(), error);
+        to_read = std::move(failed);
+        asio::steady_timer timer(co_await asio::this_coro::executor, delay);
+        co_await timer.async_wait(asio::use_awaitable);
+        delay *= 2;
+    }
 
     std::size_t restored = 0;
     for (std::size_t begin = 0; begin < requests.size(); begin += kWriteChunk) {
         if (begin > 0) co_await yield_to_io();
-        const std::size_t end = std::min(begin + kWriteChunk, requests.size());
-        const auto outcomes = m_sub_mgr.restore_batch(
-            std::span<const restore_request>(requests).subspan(begin, end - begin));
-        for (std::size_t j = begin; j < end; ++j) {
-            const std::string& key = valid_keys[pending[j].key_index];
-            const auto& outcome = outcomes[j - begin];
-            if (!outcome.restored) {
-                m_log->warn("lease_manager: ignoring invalid lease '{}': {}", key, outcome.error);
-                continue;
-            }
-            const auto created = pending[j].created == std::chrono::system_clock::time_point{}
-                ? std::chrono::system_clock::now() : pending[j].created;
-            m_leases[key].expiry = created + std::chrono::seconds(m_ttl_seconds);
-            ++restored;
-        }
+        const std::size_t n = std::min(kWriteChunk, requests.size() - begin);
+        restored += apply_restores(std::span<const restore_request>(requests).subspan(begin, n),
+                                   std::span<const pending_restore>(pending).subspan(begin, n));
     }
 
     m_log->info("lease_manager: restored {} active lease(s)", restored);
@@ -390,7 +433,10 @@ asio::awaitable<bool> lease_manager::restore_leases() {
 }
 
 asio::awaitable<void> lease_manager::reconcile_once() {
-    // One kv_get per lease rather than one listing of the bucket: a lease deleted by an
+    m_written_this_pass.clear();
+    m_reconciling = true;
+
+    // One kv_get per lease rather than only a listing of the bucket: a lease deleted by an
     // unsubscribe this instance missed (control requests are core NATS, broadcast to the fleet)
     // still has its subject in the stream as a delete marker until max_age removes it, so a key
     // listing would keep reporting it as live for up to a whole TTL. kv_get sees the marker.
@@ -402,21 +448,72 @@ asio::awaitable<void> lease_manager::reconcile_once() {
         keys.push_back(key);
         seqs.push_back(lease.write_seq);
     }
+    const std::size_t tracked = keys.size();
+
+    // The listing adds the keys this instance doesn't track: leases whose subscribe request it
+    // missed (disconnected, or still starting up) and delete markers.
+    auto listed_result = co_await list_lease_keys();
+    auto& [listed, listed_status] = listed_result;
+    if (listed_status.failed()) {
+        m_log->warn("lease_manager: failed to list leases, checking only known ones: {}",
+                    listed_status.error());
+    } else {
+        std::unordered_set<std::string_view> known(keys.begin(), keys.end());
+        std::unordered_map<std::string, uint64_t> still_rejected;
+        std::vector<std::string> unknown;
+        for (auto& key : listed) {
+            if (auto it = m_rejected.find(key); it != m_rejected.end()) still_rejected.insert(*it);
+            if (!known.contains(key) && usable_lease_key(key)) unknown.push_back(std::move(key));
+        }
+        m_rejected = std::move(still_rejected);
+        for (auto& key : unknown) {
+            keys.push_back(std::move(key));
+            seqs.push_back(0);
+        }
+    }
+
+    // Whether this instance wrote or deleted lease i after the pass started. Checked after every
+    // await: a reply requested before that no longer describes the lease, so leave it to the next
+    // pass rather than act on a stale answer (unsubscribe handles the in-memory side itself).
+    auto overtaken = [&](std::size_t i) {
+        if (m_written_this_pass.contains(keys[i])) return true;
+        auto it = m_leases.find(keys[i]);
+        return i < tracked ? it == m_leases.end() || it->second.write_seq != seqs[i]
+                           : it != m_leases.end();
+    };
 
     std::vector<std::size_t> expired;  // indexes into keys/seqs: answered "not found"
+    std::vector<std::size_t> missing;  // likewise: live in KV but not held by this instance
+    std::vector<restore_request> requests;  // for missing[i]
+    std::vector<pending_restore> pending;
     co_await get_leases(keys, [&](std::size_t i, nats_asio::kv_entry& entry,
                                   const nats_asio::status& status) {
         const std::string& key = keys[i];
-        // Re-check after the await: if the lease was deleted (unsubscribe - which handles the
-        // in-memory side itself) or written again while the lookup was in flight, this reply no
-        // longer describes it. Leave it to the next pass rather than act on a stale answer.
-        auto it = m_leases.find(key);
-        if (it == m_leases.end() || it->second.write_seq != seqs[i]) return;
+        if (overtaken(i)) return;
 
         if (!status.failed()) {
-            const auto created = entry.created == std::chrono::system_clock::time_point{}
-                ? std::chrono::system_clock::now() : entry.created;
-            it->second.expiry = created + std::chrono::seconds(m_ttl_seconds);
+            uint64_t subscription_id = 0;
+            std::string client_id;
+            parse_lease_key(key, subscription_id, client_id);
+            if (i < tracked) {
+                const auto created = entry.created == std::chrono::system_clock::time_point{}
+                    ? std::chrono::system_clock::now() : entry.created;
+                m_leases.find(key)->second.expiry = created + std::chrono::seconds(m_ttl_seconds);
+                // Tracked but not held: this instance's own write failed, so it dropped the
+                // subscription, but another instance's write of the same lease succeeded.
+                if (m_sub_mgr.holds_lease(subscription_id, client_id)) return;
+            }
+            auto rejected = m_rejected.find(key);
+            if (rejected != m_rejected.end() && rejected->second == entry.revision) return;
+            try {
+                auto request = parse_record(key, entry);
+                if (!request) return;
+                requests.push_back(std::move(*request));
+                pending.push_back({key, entry.revision, entry.created});
+                missing.push_back(i);
+            } catch (const std::exception& e) {
+                reject(key, entry.revision, e.what());
+            }
             return;
         }
         if (status.code() != nats_asio::error_code::key_not_found) {
@@ -425,13 +522,13 @@ asio::awaitable<void> lease_manager::reconcile_once() {
             return;
         }
 
-        expired.push_back(i);
+        if (i < tracked) expired.push_back(i);
     });
 
     // Drop the expired leases in chunks (subscription_manager::remove_lease_batch() - see
     // kWriteChunk's own comment), yielding between them. Each is re-checked first: a lease can be
     // renewed (or unsubscribed) after its "not found" reply was handled above, while later
-    // replies or an earlier chunk were awaited - same write_seq test as in the callback.
+    // replies or an earlier chunk were awaited.
     for (std::size_t begin = 0; begin < expired.size(); begin += kWriteChunk) {
         if (begin > 0) co_await yield_to_io();
         const std::size_t end = std::min(begin + kWriteChunk, expired.size());
@@ -439,8 +536,7 @@ asio::awaitable<void> lease_manager::reconcile_once() {
         chunk.reserve(end - begin);
         for (std::size_t j = begin; j < end; ++j) {
             const std::size_t i = expired[j];
-            auto it = m_leases.find(keys[i]);
-            if (it == m_leases.end() || it->second.write_seq != seqs[i]) continue;
+            if (overtaken(i)) continue;
             uint64_t subscription_id = 0;
             std::string client_id;
             if (parse_lease_key(keys[i], subscription_id, client_id)) {
@@ -448,10 +544,32 @@ asio::awaitable<void> lease_manager::reconcile_once() {
                             "client '{}'", subscription_id, client_id);
                 chunk.push_back({subscription_id, std::move(client_id)});
             }
-            m_leases.erase(it);
+            m_leases.erase(keys[i]);
         }
         if (!chunk.empty()) m_sub_mgr.remove_lease_batch(chunk);
     }
+
+    // Load the missing ones the same way, with the same re-check.
+    std::size_t loaded = 0;
+    for (std::size_t begin = 0; begin < missing.size(); begin += kWriteChunk) {
+        if (begin > 0) co_await yield_to_io();
+        const std::size_t end = std::min(begin + kWriteChunk, missing.size());
+        std::vector<restore_request> chunk;
+        std::vector<pending_restore> chunk_pending;
+        for (std::size_t j = begin; j < end; ++j) {
+            if (overtaken(missing[j])) continue;
+            chunk.push_back(std::move(requests[j]));
+            chunk_pending.push_back(std::move(pending[j]));
+        }
+        if (!chunk.empty()) loaded += apply_restores(chunk, chunk_pending);
+    }
+    if (loaded > 0) {
+        m_log->info("lease_manager: loaded {} lease(s) whose subscribe request this instance "
+                    "had missed", loaded);
+    }
+
+    m_reconciling = false;
+    m_written_this_pass.clear();
 }
 
 asio::awaitable<void> lease_manager::yield_to_io() {

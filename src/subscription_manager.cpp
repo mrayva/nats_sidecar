@@ -302,6 +302,12 @@ std::optional<subscription_info> subscription_manager::get_subscription(uint64_t
     return std::nullopt;
 }
 
+bool subscription_manager::holds_lease(uint64_t id, const std::string& client_id) const {
+    std::shared_lock lock(m_mutex);
+    const subscription_info* sub = find_locked(id);
+    return sub != nullptr && sub->lease_holders.contains(client_id);
+}
+
 std::optional<uint64_t> subscription_manager::find_by_expression(const std::string& expression) const {
     std::shared_lock lock(m_mutex);
     auto it = m_expr_to_id.find(expression);

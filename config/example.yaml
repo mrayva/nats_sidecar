@@ -82,7 +82,7 @@ unsubscribe_subject: "sidecar.unsubscribe"
 # churn (see the "High-churn-under-load" section's remove() fix).
 lease_bucket: "sidecar-leases"
 lease_ttl_seconds: 3600           # bucket is created/validated with this TTL
-lease_check_interval_seconds: 60  # reconcile expired/deleted lease keys
+lease_check_interval_seconds: 60  # drop expired/deleted leases, load ones this instance missed
 jetstream_replicas: 1             # replicas (1-5) for the buckets/streams the sidecar creates; 3 in a JetStream cluster
 
 # Example "responsive grace period" profile instead of the defaults above -

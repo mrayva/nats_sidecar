@@ -11,8 +11,12 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sidecar {
@@ -29,7 +33,8 @@ enum class lease_delete_result {
 
 // Lease key format: <subscription-id>.<client-id>. The JSON value contains the
 // complete subscription record, and NATS KV max_age enforces its TTL. Periodic
-// reconciliation removes subscriptions whose records have expired.
+// reconciliation removes subscriptions whose records have expired, and loads live records this
+// instance doesn't hold because it missed their (core NATS, at-most-once) subscribe request.
 
 class lease_manager {
 public:
@@ -80,7 +85,7 @@ private:
                                         std::chrono::milliseconds timeout);
     asio::awaitable<bool> restore_leases();
     asio::awaitable<void> cleanup_loop();
-    // One reconciliation pass over m_leases, factored out of
+    // One reconciliation pass over m_leases and the bucket, factored out of
     // cleanup_loop's timer-wait loop so it can be driven directly in tests
     // without waiting on a real check-interval timer.
     asio::awaitable<void> reconcile_once();
@@ -101,6 +106,29 @@ private:
         std::function<void(std::size_t, nats_asio::kv_entry&, const nats_asio::status&)>;
     asio::awaitable<void> get_leases(const std::vector<std::string>& keys,
                                      const lease_get_handler& on_result);
+
+    // Whether restore_leases()/reconcile_once() can use this listed key at all.
+    static bool usable_lease_key(const std::string& key);
+    // The subscription a lease entry describes; nullopt if it is marked deleted. Throws if the
+    // record is malformed or doesn't match its key.
+    static std::optional<restore_request> parse_record(const std::string& key,
+                                                       const nats_asio::kv_entry& entry);
+    // One lease read from KV, to be loaded into the subscription manager.
+    struct pending_restore {
+        std::string key;
+        uint64_t revision;
+        std::chrono::system_clock::time_point created;
+    };
+    // Loads one chunk (requests[i] belongs to pending[i]) and tracks what was loaded. Returns how
+    // many were; the rest are logged and noted in m_rejected.
+    std::size_t apply_restores(std::span<const restore_request> requests,
+                               std::span<const pending_restore> pending);
+    void reject(const std::string& key, uint64_t revision, std::string_view why);
+
+    // Attempts at reading the leases during startup, and the wait before the second one (doubled
+    // for each after that).
+    static constexpr int kRestoreAttempts = 4;
+    std::chrono::milliseconds m_restore_retry_delay{500};
 
     // Leases restored/removed per subscription_manager lock hold. Every write waits for the
     // in-flight worker searches to drain and blocks new ones while it waits, and it runs on the
@@ -136,6 +164,17 @@ private:
     uint64_t m_next_write_seq = 0;
     // Marks a write to `key` as issued now (creating its entry if needed) and returns its seq.
     uint64_t begin_write(const std::string& key);
+
+    // Keys written or deleted by this instance since the running reconcile pass started. A listed
+    // key it doesn't track has no write_seq to compare, and an unsubscribe erases its entry: this
+    // is what keeps the pass from loading a lease again from a reply that predates the unsubscribe.
+    std::unordered_set<std::string> m_written_this_pass;
+    bool m_reconciling = false;
+
+    // Records that couldn't be loaded, by key, with the revision seen: not parsed (or logged)
+    // again on every pass unless the lease is written again.
+    std::unordered_map<std::string, uint64_t> m_rejected;
+
     std::atomic<bool> m_stopping{false};
 };
 

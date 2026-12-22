@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 
 namespace sidecar {
@@ -27,6 +29,9 @@ struct lease_manager_test_access {
     }
     static asio::awaitable<bool> restore_leases(lease_manager& lm) {
         return lm.restore_leases();
+    }
+    static void set_restore_retry_delay(lease_manager& lm, std::chrono::milliseconds d) {
+        lm.m_restore_retry_delay = d;
     }
 };
 
@@ -524,4 +529,222 @@ TEST(lease_manager, reconcile_removes_expired_leases_across_write_chunks) {
     for (std::size_t i = 0; i < kLeases; ++i) {
         EXPECT_EQ(sub_mgr.get_subscription(ids[i]).has_value(), i % 4 == 0) << "lease " << i;
     }
+}
+
+// --- Loading leases this instance missed; startup reads that fail ---
+//
+// Subscribe requests are core NATS broadcasts, so an instance that was disconnected or still
+// starting never hears of one. Its lease is in KV all the same, and reconcile must load it.
+namespace {
+constexpr const char* kExpr = "temperature > 1.5";
+
+struct instance {
+    sidecar::subscription_manager subs{sample_attributes(), "test.output", make_log()};
+    sidecar::lease_manager leases;
+    instance(asio::io_context& ioc, std::shared_ptr<sidecar_test::fake_connection> conn)
+        : leases(ioc, conn, subs, "leases", 60, 60, make_log()) {
+        sidecar::lease_manager_test_access::set_restore_retry_delay(leases,
+                                                                    std::chrono::milliseconds(1));
+    }
+    bool reconcile(asio::io_context& ioc) {
+        return run_void_to_completion(ioc,
+            sidecar::lease_manager_test_access::reconcile_once(leases), std::chrono::seconds(20));
+    }
+    bool restore(asio::io_context& ioc) {
+        return run_to_completion<bool>(ioc,
+            sidecar::lease_manager_test_access::restore_leases(leases), std::chrono::seconds(20));
+    }
+};
+
+struct missed_lease_test : ::testing::Test {
+    asio::io_context ioc{1};
+    std::shared_ptr<sidecar_test::fake_connection> conn =
+        std::make_shared<sidecar_test::fake_connection>();
+    instance a{ioc, conn}; // hears every request
+    instance b{ioc, conn}; // hears none unless a test says so
+
+    missed_lease_test() { conn->list_deleted_keys = true; }
+    uint64_t subscribe_on_a(const std::string& expr, const std::string& client = "client-1") {
+        const auto id = a.subs.subscribe(expr, client);
+        EXPECT_TRUE(run_to_completion<bool>(ioc, a.leases.persist_lease(id, expr, client)));
+        return id;
+    }
+    void put_raw(const std::string& key, const std::string& value) {
+        auto result = run_to_completion<std::pair<uint64_t, nats_asio::status>>(
+            ioc, conn->kv_put("leases", key, value, std::chrono::seconds(1)));
+        EXPECT_TRUE(result.second.ok());
+    }
+};
+} // namespace
+
+TEST_F(missed_lease_test, reconcile_loads_it_and_later_drops_it_like_any_other) {
+    const auto id = subscribe_on_a(kExpr);
+    ASSERT_TRUE(b.reconcile(ioc));
+    auto sub = b.subs.get_subscription(id);
+    ASSERT_TRUE(sub.has_value());
+    EXPECT_EQ(sub->expression, kExpr);
+    EXPECT_TRUE(b.subs.holds_lease(id, "client-1"));
+
+    // A second client on the subscription b already has.
+    a.subs.subscribe(kExpr, "client-2");
+    ASSERT_TRUE(run_to_completion<bool>(ioc, a.leases.persist_lease(id, kExpr, "client-2")));
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_TRUE(b.subs.holds_lease(id, "client-2"));
+
+    // Both unsubscribe, which b misses too. The delete markers stay listed.
+    for (const char* client : {"client-1", "client-2"}) {
+        EXPECT_EQ(run_to_completion<sidecar::lease_delete_result>(
+                      ioc, a.leases.delete_lease(id, client)),
+                  sidecar::lease_delete_result::deleted);
+    }
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_EQ(b.subs.active_count(), 0u);
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_EQ(b.subs.active_count(), 0u) << "a delete marker must not be loaded";
+}
+
+TEST_F(missed_lease_test, more_than_one_write_chunk_is_loaded) {
+    constexpr std::size_t kLeases = 300;
+    std::vector<uint64_t> ids;
+    for (std::size_t i = 0; i < kLeases; ++i) {
+        ids.push_back(subscribe_on_a("temperature > " + std::to_string(i) + ".5"));
+    }
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_EQ(b.subs.active_count(), kLeases);
+    for (auto id : ids) EXPECT_TRUE(b.subs.holds_lease(id, "client-1")) << id;
+}
+
+// The lookup saw the lease alive, then b handled the client's unsubscribe - which also erases b's
+// record of the key - before the reply arrived. Loading it would resurrect the subscription.
+TEST_F(missed_lease_test, an_unsubscribe_during_the_lookup_wins) {
+    const auto id = subscribe_on_a(kExpr);
+    bool unsubscribed = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view)
+        -> asio::awaitable<void> {
+        if (op != "get" || unsubscribed) co_return;
+        unsubscribed = true;
+        auto deleted = co_await b.leases.delete_lease(id, "client-1");
+        EXPECT_EQ(deleted, sidecar::lease_delete_result::deleted);
+        b.subs.remove_lease(id, "client-1");
+    };
+    ASSERT_TRUE(b.reconcile(ioc));
+    conn->before_kv_reply = nullptr;
+    ASSERT_TRUE(unsubscribed);
+    EXPECT_FALSE(b.subs.get_subscription(id).has_value());
+}
+
+// Same, but after the reply was handled: the lease waits for a slower one before being loaded.
+TEST_F(missed_lease_test, an_unsubscribe_between_the_lookup_and_the_load_wins) {
+    const auto id = subscribe_on_a(kExpr);
+    const auto slow_id = subscribe_on_a("temperature > 2.5");
+    const auto slow_key = std::to_string(slow_id) + ".client-1";
+    bool unsubscribed = false;
+    conn->before_kv_reply = [&](std::string_view op, std::string_view, std::string_view key)
+        -> asio::awaitable<void> {
+        if (op != "get" || key != slow_key) co_return;
+        asio::steady_timer t(ioc, std::chrono::milliseconds(50));
+        co_await t.async_wait(asio::use_awaitable);
+        unsubscribed = true;
+        co_await b.leases.delete_lease(id, "client-1");
+        b.subs.remove_lease(id, "client-1");
+    };
+    ASSERT_TRUE(b.reconcile(ioc));
+    conn->before_kv_reply = nullptr;
+    ASSERT_TRUE(unsubscribed);
+    EXPECT_FALSE(b.subs.get_subscription(id).has_value());
+    EXPECT_TRUE(b.subs.get_subscription(slow_id).has_value());
+}
+
+// b's own write of a lease failed, so it dropped the subscription; a's write went through.
+TEST_F(missed_lease_test, a_lease_whose_own_write_failed_is_loaded_when_kv_has_it) {
+    const auto id = subscribe_on_a(kExpr);
+    conn->fail_kv_put = [](std::string_view, std::string_view) { return true; };
+    ASSERT_FALSE(run_to_completion<bool>(ioc, b.leases.persist_lease(id, kExpr, "client-1")));
+    conn->fail_kv_put = nullptr;
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_TRUE(b.subs.holds_lease(id, "client-1"));
+}
+
+TEST_F(missed_lease_test, a_bad_record_is_skipped_until_it_is_written_again) {
+    const auto record = [](const std::string& expr) {
+        return nlohmann::json({{"version", 1}, {"subscription_id", 7}, {"client_id", "c"},
+                               {"expression", expr}}).dump();
+    };
+    put_raw("7.c", record("no_such_attribute > 1"));
+    put_raw("8.c", "not json");
+    put_raw("9.c", record(kExpr)); // says 7, the key says 9
+    put_raw("junk", "x");
+    const auto good = subscribe_on_a(kExpr);
+    for (int pass = 0; pass < 2; ++pass) {
+        ASSERT_TRUE(b.reconcile(ioc));
+        EXPECT_EQ(b.subs.active_count(), 1u);
+        EXPECT_TRUE(b.subs.holds_lease(good, "client-1"));
+    }
+    put_raw("7.c", record("temperature > 9.5"));
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_TRUE(b.subs.holds_lease(7, "c"));
+}
+
+TEST_F(missed_lease_test, a_failed_listing_or_lookup_changes_nothing_and_known_leases_still_expire) {
+    const auto kept = subscribe_on_a(kExpr);
+    const auto expires = subscribe_on_a("temperature > 2.5");
+    ASSERT_TRUE(b.reconcile(ioc));
+    ASSERT_EQ(b.subs.active_count(), 2u);
+    const auto missed = subscribe_on_a("temperature > 3.5");
+    conn->kv_store.erase("leases/" + std::to_string(expires) + ".client-1");
+
+    conn->kv_keys_status = [] { return nats_asio::status(nats_asio::error_code::request_timeout); };
+    ASSERT_TRUE(b.reconcile(ioc));
+    conn->kv_keys_status = nullptr;
+    EXPECT_TRUE(b.subs.holds_lease(kept, "client-1"));
+    EXPECT_FALSE(b.subs.holds_lease(expires, "client-1"));
+
+    conn->kv_get_status = [](std::string_view, std::string_view) {
+        return nats_asio::status(nats_asio::error_code::request_timeout);
+    };
+    ASSERT_TRUE(b.reconcile(ioc));
+    conn->kv_get_status = nullptr;
+    EXPECT_TRUE(b.subs.holds_lease(kept, "client-1"));
+    EXPECT_FALSE(b.subs.holds_lease(missed, "client-1"));
+    ASSERT_TRUE(b.reconcile(ioc));
+    EXPECT_TRUE(b.subs.holds_lease(missed, "client-1"));
+}
+
+// A timed-out read used to be treated as "expired": the instance started without the lease.
+TEST_F(missed_lease_test, restore_retries_a_read_that_failed) {
+    const auto id = subscribe_on_a(kExpr);
+    const auto flaky = subscribe_on_a("temperature > 2.5");
+    const auto flaky_key = std::to_string(flaky) + ".client-1";
+    int failures = 0;
+    std::map<std::string, int> reads;
+    conn->kv_get_status = [&](std::string_view, std::string_view key) {
+        ++reads[std::string(key)];
+        return key == flaky_key && failures++ < 2
+            ? nats_asio::status(nats_asio::error_code::request_timeout) : nats_asio::status{};
+    };
+    ASSERT_TRUE(b.restore(ioc));
+    EXPECT_TRUE(b.subs.holds_lease(id, "client-1"));
+    EXPECT_TRUE(b.subs.holds_lease(flaky, "client-1"));
+    EXPECT_EQ(reads[flaky_key], 3);
+    EXPECT_EQ(reads[std::to_string(id) + ".client-1"], 1) << "only the failed read is repeated";
+}
+
+TEST_F(missed_lease_test, restore_refuses_to_start_when_a_lease_stays_unreadable) {
+    subscribe_on_a(kExpr);
+    conn->kv_get_status = [](std::string_view, std::string_view) {
+        return nats_asio::status(nats_asio::error_code::request_timeout);
+    };
+    EXPECT_FALSE(b.restore(ioc));
+}
+
+TEST_F(missed_lease_test, restore_is_not_blocked_by_expired_deleted_or_unusable_entries) {
+    const auto id = subscribe_on_a(kExpr);
+    const auto gone = subscribe_on_a("temperature > 2.5");
+    run_to_completion<sidecar::lease_delete_result>(ioc, a.leases.delete_lease(gone, "client-1"));
+    put_raw("junk", "x");
+    put_raw("5.a*b", "x"); // no kv_get can read this key
+    put_raw("8.c", "not json");
+    ASSERT_TRUE(b.restore(ioc));
+    EXPECT_EQ(b.subs.active_count(), 1u);
+    EXPECT_TRUE(b.subs.holds_lease(id, "client-1"));
 }

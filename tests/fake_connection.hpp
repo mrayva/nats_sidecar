@@ -143,6 +143,12 @@ public:
     std::function<bool(std::string_view bucket, std::string_view key)> fail_kv_create;
     std::function<bool(std::string_view bucket, std::string_view key)> fail_kv_update;
 
+    // Non-ok: that kv_get / kv_keys call answers with this status instead.
+    std::function<nats_asio::status(std::string_view bucket, std::string_view key)> kv_get_status;
+    std::function<nats_asio::status()> kv_keys_status;
+    // The real server keeps listing a deleted key until max_age removes its marker.
+    bool list_deleted_keys = false;
+
     // Awaited by kv_get/kv_delete AFTER the server-side outcome is decided (the store has been
     // read, or the delete applied) and BEFORE that reply is delivered - the window in which a
     // real reply is in flight and the single I/O thread runs other handlers. Lets a test
@@ -323,6 +329,10 @@ public:
             entry.op = it->second.op;
             reply.second = nats_asio::status{};
         }
+        if (kv_get_status) {
+            auto forced = kv_get_status(bucket, key);
+            if (forced.failed()) reply = {{}, forced};
+        }
         if (before_kv_reply) {
             auto hook = before_kv_reply;
             co_await hook("get", bucket, key);
@@ -387,9 +397,15 @@ public:
     asio::awaitable<std::pair<std::vector<std::string>, nats_asio::status>> kv_keys(
         std::string_view bucket, std::chrono::milliseconds) override {
         std::vector<std::string> keys;
+        if (kv_keys_status) {
+            auto forced = kv_keys_status();
+            if (forced.failed()) {
+                co_return std::pair<std::vector<std::string>, nats_asio::status>{{}, forced};
+            }
+        }
         const std::string prefix = std::string(bucket) + "/";
         for (const auto& [k, rec] : kv_store) {
-            if (rec.op != nats_asio::kv_entry::operation::put) continue;
+            if (rec.op != nats_asio::kv_entry::operation::put && !list_deleted_keys) continue;
             if (k.rfind(prefix, 0) == 0) keys.push_back(k.substr(prefix.size()));
         }
         co_return std::pair<std::vector<std::string>, nats_asio::status>{

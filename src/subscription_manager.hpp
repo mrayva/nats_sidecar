@@ -126,6 +126,9 @@ public:
     // Look up subscription by ID
     std::optional<subscription_info> get_subscription(uint64_t id) const;
 
+    // Whether `client_id` holds a lease on an active subscription `id`.
+    bool holds_lease(uint64_t id, const std::string& client_id) const;
+
     // Look up subscription ID by expression string
     std::optional<uint64_t> find_by_expression(const std::string& expression) const;
 
