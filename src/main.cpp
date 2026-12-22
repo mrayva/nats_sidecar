@@ -14,6 +14,7 @@
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <pthread.h>
@@ -107,7 +108,9 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
 
     // Graceful shutdown
     asio::signal_set signals(ioc, SIGINT, SIGTERM);
+    bool shutdown_requested = false;
     signals.async_wait([&](auto, auto) {
+        shutdown_requested = true;
         console->info("Shutting down...");
         ioc.stop();
     });
@@ -198,11 +201,26 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
             }
             co_await engine->start(c);
         },
-        asio::detached
+        [console, &ioc](std::exception_ptr error) {
+            // Without this an exception would vanish, leaving a process that is up, reports
+            // healthy and matches nothing.
+            if (!error) return;
+            try {
+                std::rethrow_exception(error);
+            } catch (const std::exception& e) {
+                console->error("Sidecar engine failed to start: {}", e.what());
+            } catch (...) {
+                console->error("Sidecar engine failed to start: unknown error");
+            }
+            ioc.stop();
+        }
     );
 
     // Run the event loop (single thread)
     ioc.run();
+    // Only a signal is a normal way out; the engine stops the loop itself when it refuses to
+    // start. Exit non-zero then, so a supervisor restarting on failure does restart it.
+    const bool failed = !shutdown_requested;
 
     // Shutdown ordering:
     // 1. Stop worker threads (drain queue + join)
@@ -228,7 +246,7 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     ioc.run();
 
     console->info("nats_sidecar stopped");
-    return 0;
+    return failed ? 1 : 0;
 }
 
 } // namespace

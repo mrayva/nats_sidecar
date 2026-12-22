@@ -1,6 +1,8 @@
 #include "cli.hpp"
 #include <gtest/gtest.h>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -670,4 +672,60 @@ TEST(cli, apply_cli_overrides_allows_unrelated_flags_when_connections_configured
     auto err = sidecar::apply_cli_overrides(cfg, result);
     ASSERT_FALSE(err.has_value()) << *err;
     EXPECT_EQ(cfg.log_level, "debug");
+}
+
+// --- finalize_and_validate_config: output must be publishable and must not loop back as input ---
+
+namespace {
+std::optional<std::string> validate_subjects(std::vector<std::string> inputs, std::string prefix,
+                                             std::string updates = "") {
+    sidecar::config cfg;
+    cfg.input_subjects = std::move(inputs);
+    cfg.format = sidecar::binary_format::msgpack;
+    cfg.output_prefix = std::move(prefix);
+    cfg.output_stream_enabled = !updates.empty();
+    cfg.output_updates_prefix = std::move(updates);
+    cfg.attributes = {{"temperature", sidecar::attribute_type::float_val}};
+    return sidecar::finalize_and_validate_config(cfg);
+}
+} // namespace
+
+TEST(cli, finalize_and_validate_config_rejects_an_unpublishable_output_prefix) {
+    // Empty prefix: defaults to the (wildcard) input subject.
+    for (const std::string input : {"in.>", "in.*", ">"}) {
+        auto err = validate_subjects({input}, "");
+        ASSERT_TRUE(err.has_value()) << input;
+        EXPECT_NE(err->find("output_prefix"), std::string::npos) << *err;
+    }
+    for (const std::string prefix : {"out.*", "out.>", "out.", ".out", "a..b", "a b"}) {
+        EXPECT_TRUE(validate_subjects({"in"}, prefix).has_value()) << prefix;
+    }
+}
+
+TEST(cli, finalize_and_validate_config_rejects_output_that_loops_back_as_input) {
+    const std::vector<std::pair<std::string, std::string>> loops = {
+        {">", "out"}, {"in.>", "in"}, {"in.>", "in.matched"}, {"in.*", "in"},
+        {"*.matched.*", "in.matched"}, {"*.>", "out"}, {"in.7", "in"}, {"in.matched.>", "in.matched"},
+    };
+    for (const auto& [input, prefix] : loops) {
+        auto err = validate_subjects({"other", input}, prefix);
+        ASSERT_TRUE(err.has_value()) << input << " / " << prefix;
+        EXPECT_NE(err->find("loop"), std::string::npos) << *err;
+    }
+    const std::vector<std::pair<std::string, std::string>> fine = {
+        {"in", "in"}, {"in.>", "out"}, {"in.*", "in.matched"}, {"in.x", "in"}, {"in.>", "inner"},
+        {"in.*.x", "in"}, {"in.matched.*.>", "in.matched"}, {"in.x7", "in"},
+    };
+    for (const auto& [input, prefix] : fine) {
+        auto err = validate_subjects({"other", input}, prefix);
+        EXPECT_FALSE(err.has_value()) << input << " / " << prefix << ": " << *err;
+    }
+}
+
+TEST(cli, finalize_and_validate_config_checks_the_updates_prefix_only_when_enabled) {
+    EXPECT_FALSE(validate_subjects({"upd.>"}, "out").has_value());
+    auto err = validate_subjects({"upd.>"}, "out", "upd.rows");
+    ASSERT_TRUE(err.has_value());
+    EXPECT_NE(err->find("output_updates_prefix"), std::string::npos) << *err;
+    EXPECT_FALSE(validate_subjects({"in.>"}, "out", "upd.rows").has_value());
 }

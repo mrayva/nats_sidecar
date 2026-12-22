@@ -203,7 +203,8 @@ private:
     // (see worker_loop()'s own comment) can never drift from it - same comparison, same atomics,
     // same thresholds, on both call sites.
 
-    // Reserves one publish-task slot and `estimated_bytes` against the configured limits.
+    // Reserves one publish-task slot and `estimated_bytes` against the configured limits. A
+    // message alone in flight is exempt from the byte limit, so an oversized one can go out.
     // Returns true (reserved - caller may proceed) or false (rejected - already rolled back both
     // reservations; caller still bumps m_publish_tasks_dropped and `continue`s itself, matching
     // this dance's pre-refactor inline shape).

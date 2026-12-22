@@ -24,6 +24,8 @@ namespace {
 // rewriting its expression to "false" rather than removed).
 struct dnf_result {
     std::vector<pstree_clause> clauses;
+    // Total size of `clauses`: one per predicate plus one per value it compares against.
+    std::size_t weight = 0;
 };
 
 // Generous but real: an expression nesting ORs inside ANDs multiplies clause counts
@@ -31,6 +33,10 @@ struct dnf_result {
 // pathological expression before it silently spends unbounded time/memory on
 // PSTDynamic::insertSubscription() calls, one per clause.
 constexpr std::size_t kMaxDnfClauses = 4096;
+
+// The clause cap alone doesn't bound memory: each clause can itself be long (many ANDed predicates,
+// or a large `in` list copied into every clause). About 40-100 bytes per unit.
+constexpr std::size_t kMaxDnfWeight = 1'000'000;
 
 void check_clause_cap(std::size_t count) {
     if (count > kMaxDnfClauses) {
@@ -40,8 +46,29 @@ void check_clause_cap(std::size_t count) {
     }
 }
 
-dnf_result cross_product(const dnf_result& a, const dnf_result& b) {
+dnf_result cross_product(dnf_result a, dnf_result b) {
+    // Checked before building anything: both sides may be near the cap, and their product
+    // (up to 16M clauses) would exhaust memory before a check on the finished result. Neither
+    // product can overflow - each factor is itself already capped or bounded by the request size.
+    check_clause_cap(a.clauses.size() * b.clauses.size());
+    const std::size_t weight = a.weight * b.clauses.size() + b.weight * a.clauses.size();
+    if (!a.clauses.empty() && !b.clauses.empty() && weight > kMaxDnfWeight) {
+        throw matching_engine_error(
+            "pstree: expression's OR/AND expansion is too large to index (more than " +
+            std::to_string(kMaxDnfWeight) + " predicates and values)");
+    }
+    // Plain `x and y`, no OR on either side: move the predicates. Copying them made a chain of N
+    // ANDs recopy the growing clause N times (either side can be the long one: be-tree reorders
+    // operands).
+    if (a.clauses.size() == 1 && b.clauses.size() == 1) {
+        pstree_clause& ca = a.clauses.front();
+        pstree_clause& cb = b.clauses.front();
+        ca.insert(ca.end(), std::make_move_iterator(cb.begin()), std::make_move_iterator(cb.end()));
+        a.weight = weight;
+        return a;
+    }
     dnf_result out;
+    out.weight = a.clauses.empty() || b.clauses.empty() ? 0 : weight;
     out.clauses.reserve(a.clauses.size() * b.clauses.size());
     for (const auto& ca : a.clauses) {
         for (const auto& cb : b.clauses) {
@@ -50,7 +77,6 @@ dnf_result cross_product(const dnf_result& a, const dnf_result& b) {
             out.clauses.push_back(std::move(combined));
         }
     }
-    check_clause_cap(out.clauses.size());
     return out;
 }
 
@@ -58,11 +84,13 @@ dnf_result union_of(dnf_result a, dnf_result b) {
     a.clauses.insert(a.clauses.end(), std::make_move_iterator(b.clauses.begin()),
                       std::make_move_iterator(b.clauses.end()));
     check_clause_cap(a.clauses.size());
+    a.weight += b.weight;
     return a;
 }
 
 dnf_result single_predicate(pstree::SubPredicate pred) {
     dnf_result out;
+    out.weight = 1 + pred.vals.size();
     out.clauses.push_back({std::move(pred)});
     return out;
 }
@@ -116,13 +144,13 @@ dnf_result to_dnf_bool_expr(const struct ast_bool_expr& b, bool negate, const de
             auto rhs = to_dnf(b.binary.rhs, negate, decimalScales);
             // De Morgan: NOT(A and B) = NOT(A) or NOT(B) - OR'd, not cross-multiplied.
             return negate ? union_of(std::move(lhs), std::move(rhs))
-                          : cross_product(lhs, rhs);
+                          : cross_product(std::move(lhs), std::move(rhs));
         }
         case AST_BOOL_OR: {
             auto lhs = to_dnf(b.binary.lhs, negate, decimalScales);
             auto rhs = to_dnf(b.binary.rhs, negate, decimalScales);
             // De Morgan: NOT(A or B) = NOT(A) and NOT(B) - cross-multiplied, not OR'd.
-            return negate ? cross_product(lhs, rhs)
+            return negate ? cross_product(std::move(lhs), std::move(rhs))
                           : union_of(std::move(lhs), std::move(rhs));
         }
         case AST_BOOL_NOT:

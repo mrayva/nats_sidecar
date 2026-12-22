@@ -2,8 +2,11 @@
 #include <asio/ip/address.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace sidecar {
 
@@ -222,6 +225,42 @@ const char* binary_format_name(binary_format f) {
     return "?";
 }
 
+std::vector<std::string_view> subject_tokens(std::string_view subject) {
+    std::vector<std::string_view> tokens;
+    for (std::size_t start = 0;;) {
+        const auto dot = subject.find('.', start);
+        tokens.push_back(subject.substr(start, dot - start));
+        if (dot == std::string_view::npos) return tokens;
+        start = dot + 1;
+    }
+}
+
+// Whether something can be published to `prefix` + ".<id>": no wildcards, whitespace or empty tokens.
+bool publishable_prefix(std::string_view prefix) {
+    if (prefix.find_first_of(" \t\r\n") != std::string_view::npos) return false;
+    for (auto token : subject_tokens(prefix)) {
+        if (token.empty() || token == "*" || token == ">") return false;
+    }
+    return true;
+}
+
+// Whether the subscription subject `input` receives "<prefix>.<id>" for some numeric id.
+bool input_receives_output(std::string_view input, std::string_view prefix) {
+    const auto in = subject_tokens(input);
+    const auto out = subject_tokens(prefix); // the id token follows these
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == ">") return i <= out.size();
+        if (i > out.size()) return false;
+        if (in[i] == "*") continue;
+        if (i < out.size() ? in[i] != out[i]
+                           : in[i].empty() ||
+                             in[i].find_first_not_of("0123456789") != std::string_view::npos) {
+            return false;
+        }
+    }
+    return in.size() == out.size() + 1;
+}
+
 } // namespace
 
 std::optional<std::string> finalize_and_validate_config(config& cfg) {
@@ -258,6 +297,32 @@ std::optional<std::string> finalize_and_validate_config(config& cfg) {
     // even when output_stream_enabled is false (config.hpp's own comment: only read when true).
     if (cfg.output_updates_prefix.empty()) {
         cfg.output_updates_prefix = cfg.output_prefix + ".updates";
+    }
+
+    // Output must be publishable, and must not come back as input: a matched message would be
+    // matched and republished again without end.
+    std::vector<std::pair<const char*, std::string>> outputs{{"output_prefix", cfg.output_prefix}};
+    if (cfg.output_stream_enabled) {
+        outputs.emplace_back("output_updates_prefix", cfg.output_updates_prefix);
+    }
+    for (const auto& [setting, prefix] : outputs) {
+        if (!publishable_prefix(prefix)) {
+            return fmt::format(
+                "{} '{}' is not a subject that can be published to (no wildcards, spaces or empty "
+                "tokens); it defaults to the input subject, so set it explicitly when that is a "
+                "wildcard", setting, prefix);
+        }
+        for (const auto& c : conns) {
+            for (const auto& subject : c.subjects) {
+                if (input_receives_output(subject, prefix)) {
+                    return fmt::format(
+                        "connection '{}': input subject '{}' also receives the output subjects "
+                        "'{}.<id>' ({}), so matched messages would be processed again in a loop - "
+                        "use an output prefix outside the input subjects",
+                        c.name, subject, prefix, setting);
+                }
+            }
+        }
     }
 
     if (cfg.attributes.empty()) {

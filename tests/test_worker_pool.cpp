@@ -528,21 +528,14 @@ TEST(worker_pool, publish_flushes_in_bounded_chunks_when_fan_out_is_large) {
     }
 }
 
-TEST(worker_pool, publish_bytes_backpressure_drops_when_estimated_size_exceeds_cap) {
-    // Guards against the follow-up half of the same 2026-08-29 bug: bounding
-    // one task's own buffer (publish_chunk_bytes) doesn't bound the
-    // AGGREGATE across many concurrently in-flight tasks - up to
-    // publish_max_inflight * publish_chunk_bytes could still accumulate, and
-    // in a real re-run RIGHT AFTER the chunking fix, RSS climbed toward
-    // multiple GB/instance again before it was caught. publish_max_inflight_
-    // bytes reserves each task's upfront estimated size against an
-    // aggregate cap before it's even spawned - here the cap is small enough
-    // that a single small match's own estimate already exceeds it, so the
-    // task must be dropped before ever calling write_raw, exactly like the
-    // existing publish_max_inflight task-count cap already does.
+// publish_max_inflight_bytes caps the aggregate estimated size of in-flight publish work: chunking
+// one message's writes (publish_chunk_bytes) doesn't bound the sum over many messages. But a
+// message whose own estimate exceeds the cap must still go out when nothing else is in flight -
+// otherwise it is dropped every time (redelivered forever in JetStream mode), however idle the pool.
+TEST(worker_pool, publish_byte_cap_admits_an_oversized_message_alone_and_drops_others_meanwhile) {
     asio::io_context ioc(1);
     auto cfg = worker_config();
-    cfg.publish_max_inflight_bytes = 10;
+    cfg.publish_max_inflight_bytes = 10; // smaller than any message's estimate
     sidecar::attribute_schema schema(cfg.attributes);
     sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
     subscriptions.subscribe("value > 10", "client-1");
@@ -556,24 +549,38 @@ TEST(worker_pool, publish_bytes_backpressure_drops_when_estimated_size_exceeds_c
 
     sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
     pool.start();
+    // The io_context isn't running yet, so an admitted message stays in flight.
+    auto wait_processed = [&](uint64_t n) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        // publish_inflight / tasks_dropped are settled after `processed`, so wait for those.
+        auto settled = [&] {
+            auto s = pool.get_stats();
+            return s.processed == n && s.publish_inflight + s.publish_tasks_dropped == n;
+        };
+        while (!settled() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return settled();
+    };
     ASSERT_TRUE(pool.enqueue(matching_payload(42)));
+    ASSERT_TRUE(wait_processed(1));
+    EXPECT_EQ(pool.get_stats().publish_inflight, 1u) << "alone in flight: admitted despite the cap";
+    EXPECT_EQ(pool.get_stats().publish_tasks_dropped, 0u);
+
+    ASSERT_TRUE(pool.enqueue(matching_payload(43)));
+    ASSERT_TRUE(wait_processed(2));
+    EXPECT_EQ(pool.get_stats().publish_tasks_dropped, 1u) << "not alone: the byte cap applies";
 
     ASSERT_TRUE(drive_until(
-        ioc, [&] { return pool.get_stats().processed > 0; }, std::chrono::seconds(2)));
-    // No publish work should ever be posted once the byte cap rejects it;
-    // give the (absent) publish coroutine a moment it can't use.
-    ioc.restart();
-    ioc.run_for(std::chrono::milliseconds(50));
+        ioc, [&] { return pool.get_stats().publish_inflight == 0; }, std::chrono::seconds(2)));
     pool.stop();
 
     auto stats = pool.get_stats();
-    EXPECT_EQ(stats.matched, 1u);
-    EXPECT_EQ(stats.published, 0u);
+    EXPECT_EQ(stats.matched, 2u);
+    EXPECT_EQ(stats.published, 1u);
     EXPECT_EQ(stats.publish_tasks_dropped, 1u);
-    EXPECT_EQ(stats.publish_inflight, 0u);
     EXPECT_EQ(stats.publish_inflight_bytes, 0u);
-    EXPECT_EQ(write_raw_calls.load(), 0)
-        << "the estimated-size byte cap must reject the task before it ever writes";
+    EXPECT_EQ(write_raw_calls.load(), 1);
 }
 
 // --- Columnar batches (enqueue(..., columnar=true)) ---

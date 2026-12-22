@@ -189,12 +189,43 @@ def stop_process(process: subprocess.Popen, name: str) -> None:
         raise RuntimeError(f"{name} exited with status {returncode}")
 
 
+def check_refused_startup_exits_nonzero(nats_server: Path, sidecar_bin: Path, config: Path) -> None:
+    """Without JetStream the sidecar refuses to start; it must say so in its exit status, or a
+    supervisor that restarts on failure leaves it down."""
+    port = free_port()
+    with tempfile.TemporaryDirectory(prefix="nats-sidecar-refused-") as temp:
+        server_log = Path(temp) / "nats-server.log"
+        sidecar_log = Path(temp) / "sidecar.log"
+        server = None
+        sidecar = None
+        try:
+            with server_log.open("w") as output:
+                server = subprocess.Popen([str(nats_server), "-a", "127.0.0.1", "-p", str(port)],
+                                          stdout=output, stderr=subprocess.STDOUT)
+            wait_for_log(server, server_log, "Server is ready")
+            with sidecar_log.open("w") as output:
+                sidecar = subprocess.Popen([str(sidecar_bin), "-c", str(config), "-p", str(port)],
+                                           stdout=output, stderr=subprocess.STDOUT)
+            returncode = sidecar.wait(timeout=30)
+            log = sidecar_log.read_text(errors="replace")
+            if returncode != 1 or "refusing unsafe startup" not in log:
+                raise AssertionError(f"expected a refused startup with status 1, got {returncode}:\n{log}")
+        finally:
+            if sidecar is not None and sidecar.poll() is None:
+                sidecar.kill()
+                sidecar.wait()
+            if server is not None:
+                stop_process(server, "nats-server")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nats-server", required=True, type=Path)
     parser.add_argument("--sidecar", required=True, type=Path)
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args()
+
+    check_refused_startup_exits_nonzero(args.nats_server, args.sidecar, args.config)
 
     port = free_port()
     server = None
@@ -280,6 +311,17 @@ def main() -> None:
             )
             if second.get("id") != 2:
                 raise AssertionError(f"restored ID sequence was not preserved: {second}")
+
+            # Used to overflow the stack and kill the process (every process: it is broadcast).
+            huge = client.request(
+                "sidecar.subscribe",
+                {
+                    "expression": " and ".join(["temperature > 1.0"] * 30000),
+                    "client_id": "integration-client-1",
+                },
+            )
+            if "operators" not in huge.get("error", ""):
+                raise AssertionError(f"oversized expression was not rejected: {str(huge)[:200]}")
 
             for subscription_id, client_id in (
                 (1, "integration-client-1"),

@@ -222,8 +222,13 @@ bool worker_pool::try_reserve_publish_capacity(std::size_t estimated_bytes) {
         1, std::memory_order_acq_rel);
     const auto previous_inflight_bytes = m_publish_counters->publish_inflight_bytes.fetch_add(
         estimated_bytes, std::memory_order_acq_rel);
+    // With nothing else in flight the byte cap doesn't apply: a message whose own estimate exceeds
+    // it would otherwise be dropped every time, however idle the pool - never published, and in
+    // JetStream mode redelivered forever. At most one such message is admitted at a time, and its
+    // frames are still built and written in publish_chunk_bytes pieces.
     if (previous_inflight >= m_publish_max_inflight ||
-        previous_inflight_bytes + estimated_bytes > m_publish_max_inflight_bytes) {
+        (previous_inflight > 0 &&
+         previous_inflight_bytes + estimated_bytes > m_publish_max_inflight_bytes)) {
         m_publish_counters->publish_inflight.fetch_sub(1, std::memory_order_acq_rel);
         m_publish_counters->publish_inflight_bytes.fetch_sub(
             estimated_bytes, std::memory_order_acq_rel);
@@ -237,7 +242,9 @@ bool worker_pool::adjust_reserved_publish_bytes(std::size_t old_estimate, std::s
         const std::size_t delta = new_estimate - old_estimate;
         const auto previous = m_publish_counters->publish_inflight_bytes.fetch_add(
             delta, std::memory_order_acq_rel);
-        if (previous + delta > m_publish_max_inflight_bytes) {
+        // Same exception as there: a message alone in flight (this one's own slot is the 1).
+        if (previous + delta > m_publish_max_inflight_bytes &&
+            m_publish_counters->publish_inflight.load(std::memory_order_acquire) > 1) {
             // Growing the provisional (count-pass) reservation to the real size would exceed the
             // byte cap - same check try_reserve_publish_capacity() applies to a fresh reservation.
             m_publish_counters->publish_inflight_bytes.fetch_sub(delta, std::memory_order_acq_rel);

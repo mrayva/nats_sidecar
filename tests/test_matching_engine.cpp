@@ -1,8 +1,11 @@
 #include "matching_engine.hpp"
+#include "dialect.hpp"
 #include "pstree_event_sink.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
 #include <functional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -216,6 +219,91 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<sidecar::engine_type>& info) {
         return engine_name(info.param);
     });
+
+namespace {
+std::string repeat_joined(const std::string& term, const std::string& op, std::size_t terms) {
+    std::string out = term;
+    for (std::size_t i = 1; i < terms; ++i) out += op + term;
+    return out;
+}
+} // namespace
+
+namespace {
+constexpr sidecar::engine_type kAllEngines[] = {
+    sidecar::engine_type::atree, sidecar::engine_type::betree, sidecar::engine_type::pstree};
+
+// Whether subscription `id` matches an event with only trade_price set (every engine accepts it).
+bool matches_price(const sidecar::matching_engine& engine, uint64_t id, double price) {
+    auto event = engine.make_event();
+    event->with_float("trade_price", price);
+    return contains(engine.search(*event), id);
+}
+} // namespace
+
+// Engines walk a parsed expression recursively, so an unbounded one overflowed the stack: one
+// subscribe request crashed every instance.
+TEST(matching_engine, too_many_operators_are_rejected_instead_of_overflowing_the_stack) {
+    for (auto type : kAllEngines) {
+        SCOPED_TRACE(static_cast<int>(type));
+        auto engine = sidecar::build_matching_engine(type, trade_attributes());
+        for (const std::string op : {" and ", " or ", "&&", "||"}) {
+            EXPECT_THROW(engine->insert(1, repeat_joined("(trade_price > 1.0)", op, 100'000)),
+                         sidecar::matching_engine_error) << op;
+        }
+        std::string nots;
+        for (int i = 0; i < 100'000; ++i) nots += "not ";
+        EXPECT_THROW(engine->insert(1, nots + "active"), sidecar::matching_engine_error);
+        // Still usable afterwards.
+        engine->insert(2, "trade_price > 100.0");
+        EXPECT_TRUE(matches_price(*engine, 2, 150.0));
+    }
+}
+
+TEST(matching_engine, an_and_chain_at_the_operator_limit_still_works) {
+    const auto limit = sidecar::kMaxExpressionOperators;
+    for (auto type : kAllEngines) {
+        SCOPED_TRACE(static_cast<int>(type));
+        auto engine = sidecar::build_matching_engine(type, trade_attributes());
+        engine->insert(1, repeat_joined("trade_price > 100.0", " and ", limit + 1));
+        EXPECT_TRUE(matches_price(*engine, 1, 150.0));
+        EXPECT_FALSE(matches_price(*engine, 1, 50.0));
+        EXPECT_THROW(engine->insert(2, repeat_joined("trade_price > 100.0", " and ", limit + 2)),
+                     sidecar::matching_engine_error);
+    }
+}
+
+// a-tree's `all of` is rewritten to one `and` term per value, so a list can hide a long chain.
+TEST(matching_engine, atree_rejects_an_all_of_list_that_expands_past_the_operator_limit) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::atree, trade_attributes());
+    EXPECT_THROW(engine->insert(1, "tags all of (" + repeat_joined("\"a\"", ", ", 100'000) + ")"),
+                 sidecar::matching_engine_error);
+}
+
+// Both sides are within the clause cap; only their product isn't. It used to be built in full
+// (16M clauses, several GB) before being checked.
+TEST(matching_engine, pstree_rejects_an_oversized_or_and_product_without_building_it) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    const std::string side = "(" + repeat_joined("trade_volume = 1", " or ", 2000) + ")";
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_THROW(engine->insert(1, side + " and " + side), sidecar::matching_engine_error);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+}
+
+// Within the clause cap, but every clause would carry a copy of the long list.
+TEST(matching_engine, pstree_rejects_an_expansion_that_copies_a_long_list_into_many_clauses) {
+    auto engine = sidecar::build_matching_engine(sidecar::engine_type::pstree, trade_attributes());
+    std::string list = "trade_volume in (0";
+    for (int i = 1; i < 2000; ++i) list += "," + std::to_string(i);
+    list += ")";
+    const std::string many = "(" + repeat_joined("trade_price > 1.0", " or ", 1000) + ")";
+    EXPECT_THROW(engine->insert(1, list + " and " + many), sidecar::matching_engine_error);
+    EXPECT_THROW(engine->insert(1, many + " and " + list), sidecar::matching_engine_error);
+    engine->insert(2, list + " and (trade_price > 100.0 or active)");
+    auto event = engine->make_event();
+    event->with_float("trade_price", 150.0);
+    event->with_integer("trade_volume", 100);
+    EXPECT_TRUE(contains(engine->search(*event), 2));
+}
 
 TEST(matching_engine, betree_rejects_is_not_empty) {
     // is_empty/is_not_empty apply to list-typed attributes, not scalars.

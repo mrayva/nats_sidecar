@@ -72,7 +72,40 @@ parse_paren_list(std::string_view expr, std::size_t open_paren_pos) {
 
 } // namespace
 
+void check_expression_complexity(std::string_view expr) {
+    std::size_t operators = 0;
+    std::size_t i = 0;
+    while (i < expr.size()) {
+        const char c = expr[i];
+        if (is_ident_start(c)) {
+            const std::size_t start = i;
+            // Not is_ident_char(): '-' can directly follow an operator ("and-1 in ids").
+            while (i < expr.size() &&
+                   (std::isalnum(static_cast<unsigned char>(expr[i])) || expr[i] == '_')) {
+                ++i;
+            }
+            const std::string_view word = expr.substr(start, i - start);
+            if (word == "and" || word == "or" || word == "not") ++operators;
+            continue;
+        }
+        if (c == '!') {
+            ++operators;
+        } else if ((c == '&' || c == '|') && i + 1 < expr.size() && expr[i + 1] == c) {
+            ++operators;
+            ++i;
+        }
+        ++i;
+    }
+    if (operators > kMaxExpressionOperators) {
+        throw std::runtime_error(
+            "expression has " + std::to_string(operators) + " and/or/not operators, more than the " +
+            std::to_string(kMaxExpressionOperators) + " allowed");
+    }
+}
+
 std::string translate_to_betree_dialect(std::string_view expr) {
+    check_expression_complexity(expr);
+
     // Rolling window of the last three identifier-shaped tokens seen
     // outside quotes, to catch "is not empty" wherever it appears.
     std::array<std::string, 3> window;
@@ -204,6 +237,8 @@ std::string translate_to_atree_dialect(std::string_view expr) {
     }
 
     out.append(expr.substr(copied_up_to));
+    // On the result, not the input: a long "all of (...)" list becomes a long `and` chain.
+    check_expression_complexity(out);
     return out;
 }
 

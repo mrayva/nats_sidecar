@@ -202,3 +202,22 @@ TEST(betree_negation, unparseable_or_unsupported_input_is_left_alone) {
     const char* geo = "not geo_within_radius(100.0, 100.0, 10.0)";
     EXPECT_EQ(sidecar::align_betree_negation(geo), geo);
 }
+
+TEST(dialect, complexity_check_counts_every_operator_spelling) {
+    auto rejected = [](const std::string& unit, std::size_t n) {
+        std::string expr;
+        for (std::size_t i = 0; i < n; ++i) expr += unit;
+        try { sidecar::check_expression_complexity(expr); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    const auto limit = sidecar::kMaxExpressionOperators;
+    // "and-1": '-' ends the keyword. "1or": a digit doesn't start a word.
+    for (const std::string unit : {"a and ", "a or ", "not ", "a&&", "a||", "!", "a and-1 in b ", "a=1or "}) {
+        EXPECT_FALSE(rejected(unit, limit)) << unit;
+        EXPECT_TRUE(rejected(unit, limit + 1)) << unit;
+    }
+    // Not operators: longer words, comparisons, list separators.
+    for (const std::string unit : {"android ", "x_or ", "nothing ", "a <> 1 ", "1, ", "(", "and_1 "}) {
+        EXPECT_FALSE(rejected(unit, limit * 4)) << unit;
+    }
+}

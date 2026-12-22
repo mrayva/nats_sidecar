@@ -293,7 +293,10 @@ engine: pstree             # atree | betree | pstree (default)
 
 # Output: matched messages published to <output_prefix>.<subscription_id>,
 # shared by every input connection - a client's subscribed expression
-# matches a message regardless of which connection it arrived on.
+# matches a message regardless of which connection it arrived on. Must be a
+# plain subject (no wildcards), and <output_prefix>.<id> must not match any
+# input subject - matched messages would loop back as input. Both are checked
+# at startup.
 output_prefix: "sensor.filtered"
 
 # Subscription management (request/reply)
@@ -346,7 +349,8 @@ publish_chunk_bytes: 4194304
 # at once - publish_max_inflight alone only bounds task *count*, and
 # publish_chunk_bytes alone only bounds one task's own buffer, so without
 # this, up to publish_max_inflight * publish_chunk_bytes could still
-# accumulate under sustained high match fan-out.
+# accumulate under sustained high match fan-out. A single message bigger than
+# this is still published, but only while nothing else is in flight.
 publish_max_inflight_bytes: 67108864
 ```
 
@@ -561,6 +565,8 @@ All three engines accept the same expression syntax verbatim: `=`, `<>`, `<`, `<
 One operator is engine-specific: **`is not empty` is only available under `engine: atree`**. be-tree's grammar has no rule for it at all; subscribing with it under `engine: betree` (or `engine: pstree`, which parses via be-tree's own parser) is rejected at subscribe time with a clear error rather than silently misbehaving. There's no substitute expression to fall back to if you need this on be-tree/pstree.
 
 **Negation over a missing attribute never matches, on every engine.** `not (x > 10)`, `not flag`, `not (x in (1, 2))`, `x <> 5` and `x not in (...)` are all false for an event that has no `x` - a condition on an absent attribute is unknown, and so is its negation (three-valued logic: `not (x > 10 and y = 1)` still matches when `y` is present and not 1, since that alone settles it). Use `x is null` explicitly to match absence. a-tree and pstree behave this way natively; be-tree's own evaluator does not (it would make `not (x > 10)` true), so under `engine: betree` an expression containing `not` is rewritten before insertion - negation pushed down to individual conditions, each guarded by `<attr> is not null` (see `src/betree_negation.hpp`). Expressions using be-tree-only special functions (geo/segment/frequency caps/string patterns) under `not` keep be-tree's native semantics.
+
+**Size limits.** An expression may have at most 4096 `and`/`or`/`not` operators (words inside string literals count too). Under `engine: pstree`, its expansion into OR'd clauses is also limited to 4096 clauses and 1,000,000 predicates and values in total. Anything larger gets an "Invalid expression" reply.
 
 `in` / `not in` list literals accept integer or string values only, not floats. `one of` / `none of` / `all of` apply to list-typed attributes (`string_list` / `integer_list`); `is empty` / `is not empty` likewise.
 

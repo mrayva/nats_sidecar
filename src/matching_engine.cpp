@@ -117,7 +117,7 @@ public:
     void insert(uint64_t id, const std::string& expression) override {
         try {
             m_tree.insert(id, translate_to_atree_dialect(expression));
-        } catch (const atree::Error& e) {
+        } catch (const std::exception& e) { // atree::Error, or the expression was too complex
             throw matching_engine_error(e.what());
         }
     }

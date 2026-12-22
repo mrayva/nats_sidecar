@@ -5,6 +5,19 @@
 
 namespace sidecar {
 
+// The most and/or/not operators one expression may have. Every engine walks (and frees) the parsed
+// expression recursively, one or more stack frames per operator, so an unbounded expression could
+// overflow the stack - and since subscribe requests are broadcast, one request crashed every
+// instance (about 20,000 terms were enough for pstree). High enough that pstree's own 4096-clause
+// cap stays the limit that matters for a flat OR chain.
+inline constexpr std::size_t kMaxExpressionOperators = 4096;
+
+// Throws std::runtime_error if `expr` has more than kMaxExpressionOperators operators. Also counts
+// and/or/not inside string literals: skipping literals would mean agreeing with each engine's
+// lexer on where they end, and a disagreement would let operators through uncounted.
+// Both translate_to_*_dialect() functions below call it.
+void check_expression_complexity(std::string_view expr);
+
 // a-tree and be-tree agree on keyword spelling for every multi-word
 // operator except one. Confirmed against both engines' real lexers
 // (a-tree: src/lexer.rs's own test fixtures - "not in", "one of",
