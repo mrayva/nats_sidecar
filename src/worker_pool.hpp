@@ -88,8 +88,20 @@ public:
     // Spawn N worker threads. Must be called once.
     void start();
 
-    // Signal workers to stop, drain the queue, and join threads.
+    // Signal workers to stop, drain the queue, and join threads. Blocks the caller. When that is
+    // the I/O thread nothing is published meanwhile, so queued messages beyond the publish limits
+    // are dropped - shut down with drain() to avoid that.
     void stop();
+
+    // From here on, workers wait for publish capacity instead of dropping messages. For the moments
+    // between the io_context stopping and drain() running on it again; drain() or stop() must follow.
+    void prepare_drain();
+
+    // Graceful stop, run on the I/O thread: stops accepting input, then lets the workers finish the
+    // queue while the I/O thread keeps publishing. Workers wait for publish capacity instead of
+    // dropping messages (see prepare_drain()). After `timeout` it falls back to stop(). Returns whether every queued
+    // message was processed in time; follow with wait_for_publications().
+    asio::awaitable<bool> drain(std::chrono::milliseconds timeout);
 
     // Enqueue a payload for worker processing (move semantics). Plain
     // queue-group mode: no ack concept, matching today's at-most-once
@@ -140,6 +152,9 @@ private:
     };
 
     void worker_loop(unsigned int worker_id);
+
+    // Stops accepting input and tells the workers to exit once the queue is empty.
+    void request_stop();
 
     // One matched message's publish work, handed from a worker to the I/O thread: its frames are
     // written as "<prefix>.<id>" PUBs, then its reservation is released and (on success) its
@@ -210,6 +225,10 @@ private:
     // this dance's pre-refactor inline shape).
     bool try_reserve_publish_capacity(std::size_t estimated_bytes);
 
+    // try_reserve_publish_capacity(), except that during drain() it waits for capacity instead of
+    // failing. Never call it while holding a tree_read_guard.
+    bool reserve_publish_capacity(std::size_t estimated_bytes);
+
     // True-up an already-reserved publish_inflight_bytes amount from a provisional (count-pass)
     // estimate to the real one, via a single signed delta - NOT a second independent
     // reservation: publish_inflight's own task-slot reservation happens exactly once per message
@@ -252,6 +271,8 @@ private:
     unsigned int m_thread_count;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_accepting{false};
+    std::atomic<bool> m_wait_for_publish_capacity{false}; // see prepare_drain()
+    std::atomic<unsigned int> m_live_workers{0};
 
     std::size_t m_queue_max_messages;
     std::size_t m_queue_max_bytes;

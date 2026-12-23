@@ -5,6 +5,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -336,7 +337,12 @@ std::optional<std::string> finalize_and_validate_config(config& cfg) {
     // lazily, at engine-construction time, the same pattern this project already uses for the
     // REVERSE restriction (string_list/integer_list rejected for pstree, not validated here
     // either) - not a startup-time check for consistency with that existing precedent.
+    std::unordered_set<std::string_view> attribute_names;
     for (const auto& attr : cfg.attributes) {
+        if (!attribute_names.insert(attr.name).second) {
+            return fmt::format("attribute '{}' is defined more than once (--attr adds to the config "
+                               "file's attributes, it doesn't replace them)", attr.name);
+        }
         if (attr.type == attribute_type::decimal && !attr.decimal_scale) {
             return fmt::format(
                 "attribute '{}': decimal_scale is required for type 'decimal' "

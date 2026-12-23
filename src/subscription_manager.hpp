@@ -219,10 +219,19 @@ private:
     // restore()/remove_lease() bodies, for the single and batched forms. m_mutex held exclusively.
     bool restore_locked(uint64_t subscription_id, const std::string& expression,
                         const std::string& client_id);
+    // Neither logs: what remove_lease_locked() did comes back for log_lease_removal(), called once
+    // the lock is released.
+    struct lease_removal_result {
+        lease_removal outcome = lease_removal::not_found;
+        std::string removed_expression;   // fully_removed only
+        std::size_t remaining_leases = 0; // still_active only
+    };
     // `defer_rebuild` non-null: for an engine without incremental remove(), set it instead of
     // rebuilding the tree here - the caller rebuilds once after its whole batch.
-    lease_removal remove_lease_locked(uint64_t subscription_id, const std::string& client_id,
-                                      bool* defer_rebuild);
+    lease_removal_result remove_lease_locked(uint64_t subscription_id, const std::string& client_id,
+                                             bool* defer_rebuild);
+    void log_lease_removal(uint64_t subscription_id, const std::string& client_id,
+                           const lease_removal_result& result) const;
 
     // Below: the array-vs-overflow-map split (see m_subscriptions_by_id's own comment for why
     // both exist) collapsed into one small set of helpers so subscribe()/restore()/remove_lease()/

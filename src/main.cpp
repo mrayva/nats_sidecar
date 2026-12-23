@@ -224,15 +224,20 @@ int run_engine(const sidecar::config& cfg, std::shared_ptr<spdlog::logger> conso
     const bool failed = !shutdown_requested;
 
     // Shutdown ordering:
-    // 1. Stop worker threads (drain queue + join)
+    // 1. Stop taking input and requests.
+    engine->stop_intake();
     if (health) health->stop();
-    engine->stop_workers();
 
-    // 2. Resume queued publish coroutines and wait for every accepted task.
-    // 3. Drain NATS writes and close the connection deterministically.
+    // 2. Let the workers finish the queue while this loop publishes: with it stopped, a deep queue
+    //    would fill the publish limits and the rest of its messages would be dropped.
+    // 3. Wait for every accepted publication.
+    // 4. Drain NATS writes and close the connection deterministically.
     ioc.restart();
     asio::co_spawn(ioc,
         [engine, c = conn, console, &ioc]() -> asio::awaitable<void> {
+            if (!co_await engine->drain_workers(std::chrono::seconds(30))) {
+                console->warn("Timed out waiting for queued messages to be processed");
+            }
             if (!co_await engine->wait_for_publications(std::chrono::seconds(30))) {
                 console->warn("Timed out waiting for publication tasks to finish");
             }

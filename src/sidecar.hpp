@@ -38,7 +38,14 @@ public:
     // start()). Subscribe requests broadcast while it was down were missed: look for their leases.
     void on_connected();
 
-    // Stop the worker pool. Called during shutdown before ioc cleanup.
+    // Graceful shutdown: stop_intake() (no new input or requests), then drain_workers() and
+    // wait_for_publications() on the running io_context. drain_workers() lets the workers finish
+    // the queue while the I/O thread publishes (see worker_pool::drain()); false on timeout.
+    // One of drain_workers() and stop_workers() must follow stop_intake().
+    void stop_intake();
+    asio::awaitable<bool> drain_workers(std::chrono::milliseconds timeout);
+
+    // stop_intake() plus an immediate worker_pool::stop(), which blocks the calling thread.
     void stop_workers();
 
     // Wait until every accepted output publication task has completed.

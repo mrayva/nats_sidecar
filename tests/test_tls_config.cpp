@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 
 #include "tls_config.hpp"
 
@@ -14,7 +15,7 @@ class TlsConfigTest : public ::testing::Test {
 protected:
     void SetUp() override {
         dir_ = fs::temp_directory_path() /
-               ("sidecar_tls_config_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()) +
+               ("sidecar_tls_config_" + std::to_string(::getpid()) +
                 "_" + ::testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::create_directories(dir_);
     }

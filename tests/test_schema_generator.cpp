@@ -15,6 +15,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 
 namespace {
 
@@ -37,7 +38,8 @@ public:
 private:
     static std::filesystem::path make_path() {
         auto dir = std::filesystem::temp_directory_path();
-        return dir / ("sidecar_test_schema_" + std::to_string(m_counter.fetch_add(1)) + ".bin");
+        return dir / ("sidecar_test_schema_" + std::to_string(::getpid()) + "_" +
+                      std::to_string(m_counter.fetch_add(1)) + ".bin");
     }
 
     static inline std::atomic<int> m_counter{0};

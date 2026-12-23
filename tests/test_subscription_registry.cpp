@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/sinks/null_sink.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <sstream>
 #include <chrono>
 #include <string>
 
@@ -129,6 +131,22 @@ TEST(subscription_registry, resolve_id_rejects_hash_collision) {
 
     EXPECT_TRUE(status2.failed());
     EXPECT_EQ(id2, 0u);
+}
+
+// Every instance but the first adopts an existing entry on each subscribe: not worth an info line.
+TEST(subscription_registry, adopting_an_existing_entry_logs_nothing_at_info) {
+    asio::io_context ioc(1);
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    std::ostringstream out;
+    auto log = std::make_shared<spdlog::logger>(
+        "test", std::make_shared<spdlog::sinks::ostream_sink_mt>(out));
+    sidecar::subscription_registry first(conn, "test-registry", make_log());
+    sidecar::subscription_registry second(conn, "test-registry", log);
+    auto created = run_to_completion<id_result>(ioc, first.resolve_id("temperature > 30.0"));
+    auto adopted = run_to_completion<id_result>(ioc, second.resolve_id("temperature > 30.0"));
+    ASSERT_TRUE(adopted.second.ok());
+    EXPECT_EQ(adopted.first, created.first);
+    EXPECT_EQ(out.str(), "");
 }
 
 TEST(subscription_registry, resolve_id_treats_zero_revision_as_failure) {

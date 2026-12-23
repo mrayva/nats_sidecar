@@ -133,18 +133,49 @@ void worker_pool::start() {
     m_accepting.store(true, std::memory_order_release);
 
     m_threads.reserve(m_thread_count);
+    m_live_workers.store(m_thread_count, std::memory_order_release);
     for (unsigned int i = 0; i < m_thread_count; ++i) {
         m_threads.emplace_back(&worker_pool::worker_loop, this, i);
     }
     m_log->info("Worker pool started with {} threads", m_thread_count);
 }
 
-void worker_pool::stop() {
-    {
-        std::lock_guard<std::mutex> lock(m_enqueue_mutex);
-        m_accepting.store(false, std::memory_order_release);
-        if (!m_running.exchange(false)) return; // already stopped
+void worker_pool::request_stop() {
+    std::lock_guard<std::mutex> lock(m_enqueue_mutex);
+    m_accepting.store(false, std::memory_order_release);
+    m_running.store(false, std::memory_order_release);
+}
+
+void worker_pool::prepare_drain() {
+    m_wait_for_publish_capacity.store(true, std::memory_order_release);
+}
+
+asio::awaitable<bool> worker_pool::drain(std::chrono::milliseconds timeout) {
+    prepare_drain(); // first, so no worker sees the pool stopping without also seeing this
+    request_stop();
+
+    asio::steady_timer timer(co_await asio::this_coro::executor);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool drained = true;
+    while (m_live_workers.load(std::memory_order_acquire) != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            drained = false;
+            break;
+        }
+        timer.expires_after(std::chrono::milliseconds(5));
+        std::error_code ec;
+        co_await timer.async_wait(asio::redirect_error(asio::use_awaitable, ec));
     }
+    stop();
+    co_return drained;
+}
+
+void worker_pool::stop() {
+    // Joining blocks the caller, which may be the I/O thread - the only one that frees publish
+    // capacity. A worker still waiting for some would never get it.
+    m_wait_for_publish_capacity.store(false, std::memory_order_release);
+    request_stop();
+    if (m_threads.empty()) return; // never started, or already stopped
 
     for (auto& t : m_threads) {
         if (t.joinable()) t.join();
@@ -233,6 +264,14 @@ bool worker_pool::try_reserve_publish_capacity(std::size_t estimated_bytes) {
         m_publish_counters->publish_inflight_bytes.fetch_sub(
             estimated_bytes, std::memory_order_acq_rel);
         return false;
+    }
+    return true;
+}
+
+bool worker_pool::reserve_publish_capacity(std::size_t estimated_bytes) {
+    while (!try_reserve_publish_capacity(estimated_bytes)) {
+        if (!m_wait_for_publish_capacity.load(std::memory_order_acquire)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
 }
@@ -514,7 +553,11 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                     } else if (!try_reserve_publish_capacity(count_est->estimated_bytes)) {
                         // WIN: the real match (deserialize_and_match_columnar(), matchEvent()'s
                         // own expensive push_back-heavy walk) never ran at all for this message.
-                        dropped_by_adaptive_gate = true;
+                        // Except in drain(), which waits for capacity instead of dropping: the
+                        // direct path below then does that, after tree_guard is released (waiting
+                        // under it could deadlock with a writer on the I/O thread).
+                        dropped_by_adaptive_gate =
+                            !m_wait_for_publish_capacity.load(std::memory_order_acquire);
                     } else {
                         // Misprediction: the peek looked like pressure, but this specific
                         // message's own real estimate fits after all. Fall through to the real,
@@ -650,12 +693,15 @@ void worker_pool::worker_loop(unsigned int worker_id) {
                 // The real estimate no longer fits under the byte cap: give back the whole
                 // provisional reservation and treat it exactly like a failed fresh reservation.
                 release_reserved_publish_capacity(reserved_bytes);
-                m_publish_tasks_dropped.fetch_add(1, std::memory_order_relaxed);
-                qm.payload.clear();
-                continue;
+                if (!m_wait_for_publish_capacity.load(std::memory_order_acquire) ||
+                    !reserve_publish_capacity(estimated_bytes)) {
+                    m_publish_tasks_dropped.fetch_add(1, std::memory_order_relaxed);
+                    qm.payload.clear();
+                    continue;
+                }
             }
             reserved_bytes = estimated_bytes;
-        } else if (!try_reserve_publish_capacity(estimated_bytes)) {
+        } else if (!reserve_publish_capacity(estimated_bytes)) {
             m_publish_tasks_dropped.fetch_add(1, std::memory_order_relaxed);
             // Backpressure at the inflight-publish-task/byte limit: leave
             // any js_msg unacked (do not ack, do not term) so ack_wait
@@ -703,6 +749,7 @@ void worker_pool::worker_loop(unsigned int worker_id) {
     }
 
     m_log->debug("Worker {} stopped", worker_id);
+    m_live_workers.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 } // namespace sidecar

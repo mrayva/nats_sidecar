@@ -179,12 +179,10 @@ asio::awaitable<std::pair<uint64_t, nats_asio::status>> subscription_registry::r
         co_return std::pair<uint64_t, nats_asio::status>{0, create_status};
     }
 
-    // DIAGNOSTIC (temporary, added while chasing a real cross-talk bug found
-    // 2026-08-29 - see the "hash collision" branch below): log the raw
-    // create-status error text too, in case kv_create_impl's substring-based
-    // already_exists classification is itself occasionally misfiring on an
-    // unrelated server error.
-    m_log->info("subscription_registry: [diag] create already_exists for '{}' key={} raw_error='{}'",
+    // Routine: every other instance's subscribe for the same expression lands here. The raw error
+    // text is for the cross-talk bug described in the "hash collision" branch below, in case
+    // already_exists was misclassified from an unrelated server error.
+    m_log->debug("subscription_registry: create already_exists for '{}' key={} raw_error='{}'",
                 expression, key, create_status.error());
 
     // Someone else already registered this expression - adopt their id.
@@ -204,8 +202,9 @@ asio::awaitable<std::pair<uint64_t, nats_asio::status>> subscription_registry::r
             std::string_view(entry.value.data(), entry.value.size()));
         const auto existing_expression = existing.at("expression").get<std::string>();
         if (existing_expression != expression) {
-            // DIAGNOSTIC (temporary): before treating this as a real
-            // collision, immediately re-read the same key a second time.
+            // Kept as a tripwire for a rare cross-talk bug seen 2026-08-29, whose cause was
+            // never found: before treating this as a real collision,
+            // immediately re-read the same key a second time.
             // If the second read comes back correct, that's strong evidence
             // of a transport-level misdelivered reply (a stale/duplicate
             // response for a different concurrent request landing here)
@@ -225,7 +224,7 @@ asio::awaitable<std::pair<uint64_t, nats_asio::status>> subscription_registry::r
                 }
             }
             m_log->error(
-                "subscription_registry: [diag] hash collision on key '{}' - new='{}' "
+                "subscription_registry: hash collision on key '{}' - new='{}' "
                 "first_read(rev={})='{}' retry_read(rev={})='{}' self_healed={} pid={}",
                 key, expression, entry.revision, existing_expression, retry_entry.revision,
                 retry_expression, retry_expression == expression,

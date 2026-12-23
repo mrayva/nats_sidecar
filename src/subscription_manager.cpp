@@ -117,10 +117,12 @@ uint64_t subscription_manager::subscribe(const std::string& expression,
         // Present in m_expr_to_id implies a live record at this id - both are always updated
         // together (see the "new expression" branch below and remove_lease()/
         // remove_subscription()'s own paired erase_locked() calls).
-        find_locked(it->second)->lease_holders.insert(client_id);
+        const uint64_t existing = it->second;
+        find_locked(existing)->lease_holders.insert(client_id);
+        lock.unlock(); // never log under the lock: a slow log sink would stall every worker
         m_log->info("Reused subscription {} for expression '{}', client '{}'",
-                   it->second, expression, client_id);
-        return it->second;
+                   existing, expression, client_id);
+        return existing;
     }
 
     // New expression — insert directly into the live tree first to validate (throws before maps
@@ -147,6 +149,7 @@ uint64_t subscription_manager::subscribe(const std::string& expression,
     insert_locked(id, std::move(info));
     m_expr_to_id[expression] = id;
     ++m_active_count;
+    lock.unlock();
 
     m_log->info("New subscription {} for expression '{}', client '{}'",
                id, expression, client_id);
@@ -226,30 +229,54 @@ bool subscription_manager::restore_locked(uint64_t subscription_id,
 
 lease_removal subscription_manager::remove_lease(uint64_t subscription_id,
                                                  const std::string& client_id) {
-    std::unique_lock lock(m_mutex);
-    return remove_lease_locked(subscription_id, client_id, nullptr);
+    lease_removal_result result;
+    {
+        std::unique_lock lock(m_mutex);
+        result = remove_lease_locked(subscription_id, client_id, nullptr);
+    }
+    log_lease_removal(subscription_id, client_id, result);
+    return result.outcome;
 }
 
 std::vector<lease_removal> subscription_manager::remove_lease_batch(
     std::span<const lease_ref> leases) {
-    std::vector<lease_removal> results;
+    std::vector<lease_removal_result> results;
     results.reserve(leases.size());
-    std::unique_lock lock(m_mutex);
-    // An engine without incremental remove() rebuilds the whole tree per removal - once for the
-    // batch is enough, since nothing reads the tree until the lock is released.
-    bool needs_rebuild = false;
-    for (const auto& l : leases) {
-        results.push_back(remove_lease_locked(l.subscription_id, l.client_id, &needs_rebuild));
+    {
+        std::unique_lock lock(m_mutex);
+        // An engine without incremental remove() rebuilds the whole tree per removal - once for the
+        // batch is enough, since nothing reads the tree until the lock is released.
+        bool needs_rebuild = false;
+        for (const auto& l : leases) {
+            results.push_back(remove_lease_locked(l.subscription_id, l.client_id, &needs_rebuild));
+        }
+        if (needs_rebuild) rebuild_tree_locked();
     }
-    if (needs_rebuild) rebuild_tree_locked();
-    return results;
+    std::vector<lease_removal> outcomes;
+    outcomes.reserve(results.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        log_lease_removal(leases[i].subscription_id, leases[i].client_id, results[i]);
+        outcomes.push_back(results[i].outcome);
+    }
+    return outcomes;
 }
 
-lease_removal subscription_manager::remove_lease_locked(uint64_t subscription_id,
+void subscription_manager::log_lease_removal(uint64_t subscription_id, const std::string& client_id,
+                                             const lease_removal_result& result) const {
+    if (result.outcome == lease_removal::fully_removed) {
+        m_log->info("Removed subscription {} (expression '{}') - no active leases",
+                   subscription_id, result.removed_expression);
+    } else if (result.outcome == lease_removal::still_active) {
+        m_log->debug("Removed lease for client '{}' on subscription {}, {} leases remain",
+                    client_id, subscription_id, result.remaining_leases);
+    }
+}
+
+subscription_manager::lease_removal_result subscription_manager::remove_lease_locked(uint64_t subscription_id,
                                                         const std::string& client_id,
                                                         bool* defer_rebuild) {
     subscription_info* sub = find_locked(subscription_id);
-    if (sub == nullptr) return lease_removal::not_found;
+    if (sub == nullptr) return {lease_removal::not_found, {}, 0};
 
     sub->lease_holders.erase(client_id);
 
@@ -262,8 +289,6 @@ lease_removal subscription_manager::remove_lease_locked(uint64_t subscription_id
         // go back to empty rather than needing to remember anything about what it held).
         std::string removed_expression = std::move(sub->expression);
         m_expr_to_id.erase(removed_expression);
-        m_log->info("Removed subscription {} (expression '{}') - no active leases",
-                   subscription_id, removed_expression);
         erase_locked(subscription_id);
         --m_active_count;
         if (defer_rebuild != nullptr && !m_tree->supports_remove()) {
@@ -271,12 +296,10 @@ lease_removal subscription_manager::remove_lease_locked(uint64_t subscription_id
         } else {
             remove_from_tree_locked(subscription_id);
         }
-        return lease_removal::fully_removed;
+        return {lease_removal::fully_removed, std::move(removed_expression), 0};
     }
 
-    m_log->debug("Removed lease for client '{}' on subscription {}, {} leases remain",
-                client_id, subscription_id, sub->lease_holders.size());
-    return lease_removal::still_active;
+    return {lease_removal::still_active, {}, sub->lease_holders.size()};
 }
 
 bool subscription_manager::remove_subscription(uint64_t subscription_id) {
@@ -287,11 +310,12 @@ bool subscription_manager::remove_subscription(uint64_t subscription_id) {
 
     std::string expression = std::move(sub->expression);
     m_expr_to_id.erase(expression);
-    m_log->info("Force-removed subscription {} (expression '{}')",
-               subscription_id, expression);
     erase_locked(subscription_id);
     --m_active_count;
     remove_from_tree_locked(subscription_id);
+    lock.unlock();
+    m_log->info("Force-removed subscription {} (expression '{}')",
+               subscription_id, expression);
     return true;
 }
 
@@ -327,8 +351,10 @@ std::size_t subscription_manager::run_engine_maintenance() {
     const std::size_t changed = m_tree->maintain();
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();
+    const std::size_t active = m_active_count;
+    lock.unlock();
     m_log->debug("Engine maintenance re-indexed {} of {} subscriptions in {} us", changed,
-                 m_active_count, us);
+                 active, us);
     return changed;
 }
 

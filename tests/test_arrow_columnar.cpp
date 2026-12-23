@@ -975,6 +975,28 @@ TEST(arrow_columnar_rows, rejects_row_count_exceeding_column_length) {
     EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(stream)), std::runtime_error);
 }
 
+// With no columns nothing backs the row count: a tiny message claiming 200 million rows used to
+// hold a worker, and the engine's read lock, for seconds.
+TEST(arrow_columnar_rows, rejects_rows_without_columns) {
+    auto stream_with_rows = [](int64_t rows) {
+        auto schema = arrow::schema(arrow::FieldVector{});
+        auto batch = arrow::RecordBatch::Make(schema, rows, std::vector<std::shared_ptr<arrow::Array>>{});
+        auto sink = *arrow::io::BufferOutputStream::Create();
+        auto writer = *arrow::ipc::MakeStreamWriter(sink, schema);
+        EXPECT_TRUE(writer->WriteRecordBatch(*batch).ok());
+        EXPECT_TRUE(writer->Close().ok());
+        auto buffer = *sink->Finish();
+        return std::vector<char>(reinterpret_cast<const char*>(buffer->data()),
+                                 reinterpret_cast<const char*>(buffer->data()) + buffer->size());
+    };
+    auto claimed = stream_with_rows(200'000'000);
+    EXPECT_LT(claimed.size(), 512u);
+    EXPECT_THROW(sidecar::ArrowColumnarRows rows(as_span(claimed)), std::runtime_error);
+
+    auto empty = stream_with_rows(0);
+    EXPECT_EQ(sidecar::ArrowColumnarRows(as_span(empty)).size(), 0u);
+}
+
 TEST(arrow_columnar_rows, rejects_truncated_stream) {
     auto stream = build_arrow_ipc_stream({"value"}, {int64_array({1, 2, 3})});
     for (std::size_t cut : {stream.size() / 4, stream.size() / 2, stream.size() - 9}) {

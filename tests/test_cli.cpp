@@ -355,6 +355,22 @@ TEST(cli, finalize_and_validate_config_accepts_valid_config) {
     EXPECT_FALSE(sidecar::finalize_and_validate_config(cfg).has_value());
 }
 
+TEST(cli, finalize_and_validate_config_rejects_duplicate_attribute_names) {
+    sidecar::config cfg;
+    cfg.input_subjects = {"in"};
+    cfg.output_prefix = "out";
+    cfg.input_columnar = true;
+    cfg.attributes = {{"value", sidecar::attribute_type::integer},
+                      {"other", sidecar::attribute_type::integer},
+                      {"value", sidecar::attribute_type::string}};
+    auto err = sidecar::finalize_and_validate_config(cfg);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_NE(err->find("'value' is defined more than once"), std::string::npos) << *err;
+
+    cfg.attributes.back().name = "Value"; // names are case-sensitive
+    EXPECT_EQ(sidecar::finalize_and_validate_config(cfg), std::nullopt);
+}
+
 TEST(cli, finalize_and_validate_config_rejects_columnar_with_bson_format) {
     sidecar::config cfg;
     sidecar::input_connection a;

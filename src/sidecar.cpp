@@ -1,5 +1,6 @@
 #include "sidecar.hpp"
 #include "jetstream_replicas.hpp"
+#include "match_timing.hpp"
 #include <nlohmann/json.hpp>
 #include <asio/detached.hpp>
 #include <asio/redirect_error.hpp>
@@ -34,7 +35,12 @@ sidecar_engine::sidecar_engine(asio::io_context& ioc, const config& cfg,
     : m_ioc(ioc), m_cfg(cfg), m_log(std::move(log)), m_nats_link(std::move(nats_link)),
       m_sub_mgr(cfg.attributes, cfg.output_prefix, m_log, cfg.engine, cfg.output_updates_prefix),
       m_schema(cfg.attributes)
-{}
+{
+    // Calibrates on first use, with a 20 ms busy-wait. Left to the first stats report, that ran on
+    // the I/O thread with traffic flowing: nothing was published meanwhile, and matches past the
+    // publish limits were dropped.
+    (void)cycles_per_microsecond();
+}
 
 asio::awaitable<void> sidecar_engine::start(nats_asio::iconnection_sptr conn) {
     m_conn = std::move(conn);
@@ -232,7 +238,8 @@ void sidecar_engine::on_connected() {
     if (m_lease_mgr) m_lease_mgr->reconcile_soon();
 }
 
-void sidecar_engine::stop_workers() {
+void sidecar_engine::stop_intake() {
+    if (m_worker_pool) m_worker_pool->prepare_drain();
     m_shutting_down.store(true, std::memory_order_relaxed);
     for (auto& sub : m_data_subs) { if (sub) sub->cancel(); }
     for (auto& js_sub : m_input_js_subs) { if (js_sub) js_sub->stop(); }
@@ -244,9 +251,22 @@ void sidecar_engine::stop_workers() {
     if (m_list_subscriptions_sub) m_list_subscriptions_sub->cancel();
     if (m_lease_mgr) m_lease_mgr->stop();
     if (m_stats_timer) m_stats_timer->cancel();
-    if (m_worker_pool) {
-        m_worker_pool->stop();
+}
+
+void sidecar_engine::stop_workers() {
+    stop_intake();
+    if (m_worker_pool) m_worker_pool->stop();
+}
+
+asio::awaitable<bool> sidecar_engine::drain_workers(std::chrono::milliseconds timeout) {
+    if (!m_worker_pool) co_return true;
+    const auto dropped_before = m_worker_pool->get_stats().publish_tasks_dropped;
+    const bool drained = co_await m_worker_pool->drain(timeout);
+    const auto dropped = m_worker_pool->get_stats().publish_tasks_dropped - dropped_before;
+    if (dropped != 0) {
+        m_log->warn("Dropped the matches of {} queued message(s) while shutting down", dropped);
     }
+    co_return drained;
 }
 
 asio::awaitable<bool> sidecar_engine::wait_for_publications(

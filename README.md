@@ -354,6 +354,18 @@ publish_chunk_bytes: 4194304
 publish_max_inflight_bytes: 67108864
 ```
 
+Attribute names must be unique: a name defined twice is refused at startup. `--attr` adds to the
+config file's attributes, it doesn't replace them.
+
+### Shutdown
+
+On SIGINT or SIGTERM the sidecar stops taking input, finishes the messages already in its queue,
+publishes their matches and exits 0. The publish limits still hold during this, but workers wait for
+room instead of dropping matches. Processing the queue, finishing the publications and flushing the
+connection each get up to 30 seconds. If the queue isn't done by then, whatever doesn't fit the
+publish limits is dropped and a warning gives the count; dropped JetStream messages stay unacked and
+are redelivered. Give your supervisor's kill timeout enough room for the deepest queue you expect.
+
 ### Multiple input connections
 
 A single process can consume from any number of independently configured input connections at
@@ -468,7 +480,8 @@ today). Like `format` itself, `output_format` is process-wide, not per-connectio
 
 **Every Arrow message is validated before any row is read.** Input is treated as untrusted:
 each batch goes through Arrow's `ValidateFull()` (offsets, lengths and UTF-8 checked against the
-real buffer sizes), and a stream must hold exactly one `RecordBatch`. A message that fails either
+real buffer sizes), and a stream must hold exactly one `RecordBatch`, and
+a batch with rows must have at least one column. A message that fails any
 check is malformed - counted in `match_failures` and `term`'d on JetStream input, exactly like an
 undecodable payload in any other format - rather than read out of bounds (previously a string
 column with corrupt offsets could crash the process or copy unrelated memory into a published

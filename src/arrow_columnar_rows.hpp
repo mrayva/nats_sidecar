@@ -504,6 +504,13 @@ public:
 
         n_ = batch_->num_rows();
         const int num_columns = batch_->num_columns();
+        // Every supported column type needs buffers in proportion to its length, which validation
+        // checked; with no columns nothing backs the row count, so a ~150-byte message could
+        // claim billions of rows and hold a worker (and the engine's read lock) for minutes.
+        if (num_columns == 0 && n_ != 0) {
+            throw std::runtime_error("ArrowColumnarRows: RecordBatch claims " +
+                                     std::to_string(n_) + " rows but has no columns");
+        }
         keys_.reserve(static_cast<std::size_t>(num_columns));
         columns_.reserve(static_cast<std::size_t>(num_columns));
         for (int i = 0; i < num_columns; ++i) {

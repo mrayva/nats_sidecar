@@ -4,12 +4,15 @@
 #include <asio/io_context.hpp>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/sinks/base_sink.h>
 #include <spdlog/sinks/null_sink.h>
 #include <zerialize/zerialize.hpp>
 #include <zerialize/dynamic.hpp>
 #include <zerialize/protocols/msgpack.hpp>
 #include <atomic>
 #include <chrono>
+#include <latch>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -1360,4 +1363,113 @@ TEST(worker_pool, every_burst_is_fully_published_without_a_later_message_to_flus
     pool.stop();
     EXPECT_EQ(stuck_burst, -1) << "a burst's last message was never written";
     EXPECT_EQ(pool.get_stats().publish_inflight, 0u);
+}
+
+namespace {
+
+// Holds every worker thread at its first log line ("Worker N started", debug) until `gate` opens,
+// so a test can fill the queue without any of it being processed.
+class worker_gate_sink : public spdlog::sinks::sink {
+public:
+    std::latch gate{1};
+
+    void log(const spdlog::details::log_msg& msg) override {
+        if (msg.level == spdlog::level::debug &&
+            std::string_view(msg.payload.data(), msg.payload.size()).ends_with("started")) {
+            gate.wait();
+        }
+    }
+    void flush() override {}
+    void set_pattern(const std::string&) override {}
+    void set_formatter(std::unique_ptr<spdlog::formatter>) override {}
+};
+
+struct drain_result {
+    bool drained = false;
+    sidecar::worker_pool::stats stats;
+};
+
+// Queues `count` messages, each with one match, then drains a pool that allows only one
+// publication in flight. Each write takes `write_delay`.
+drain_result drain_deep_queue(bool columnar, int count, std::chrono::milliseconds write_delay,
+                              std::chrono::milliseconds timeout) {
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    cfg.engine = sidecar::engine_type::pstree;
+    cfg.input_queue_max_bytes = 1024 * 1024;
+    cfg.publish_max_inflight = 1;
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(
+        cfg.attributes, cfg.output_prefix, worker_log(), cfg.engine);
+    subscriptions.subscribe("value > 10", "client-1");
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    conn->on_write_raw = [&](std::span<const char>) -> asio::awaitable<nats_asio::status> {
+        asio::steady_timer timer(co_await asio::this_coro::executor, write_delay);
+        co_await timer.async_wait(asio::use_awaitable);
+        co_return nats_asio::status{};
+    };
+
+    auto sink = std::make_shared<worker_gate_sink>();
+    auto log = std::make_shared<spdlog::logger>("gated", sink);
+    log->set_level(spdlog::level::debug);
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, log);
+    pool.start();
+    for (int i = 0; i < count; ++i) {
+        EXPECT_TRUE(pool.enqueue(columnar ? columnar_payload({5, 42}) : matching_payload(42),
+                                 columnar));
+    }
+
+    drain_result result;
+    asio::co_spawn(ioc, [&]() -> asio::awaitable<void> {
+        result.drained = co_await pool.drain(timeout);
+        EXPECT_TRUE(co_await pool.wait_for_publications(std::chrono::seconds(5)));
+    }, asio::detached);
+    // Runs once drain() is waiting for the workers.
+    asio::post(ioc, [&] { sink->gate.count_down(); });
+    ioc.run_for(std::chrono::seconds(30));
+    EXPECT_FALSE(pool.enqueue(matching_payload(42))) << "intake stays closed";
+    result.stats = pool.get_stats();
+    return result;
+}
+
+} // namespace
+
+// At shutdown the queue used to be matched while the I/O thread was blocked waiting for the
+// workers: the publish limits filled up and every further match was dropped.
+TEST(worker_pool, drain_publishes_the_whole_queue_whatever_the_publish_limits) {
+    // Columnar on pstree goes through the adaptive count pass, which has its own drop decision.
+    for (bool columnar : {false, true}) {
+        auto [drained, stats] = drain_deep_queue(columnar, 200, std::chrono::milliseconds(0),
+                                                 std::chrono::seconds(20));
+        EXPECT_TRUE(drained) << "columnar " << columnar;
+        EXPECT_EQ(stats.processed, 200u) << "columnar " << columnar;
+        EXPECT_EQ(stats.published, 200u) << "columnar " << columnar;
+        EXPECT_EQ(stats.publish_tasks_dropped, 0u) << "columnar " << columnar;
+        EXPECT_EQ(stats.publish_inflight, 0u);
+        EXPECT_EQ(stats.publish_inflight_bytes, 0u);
+    }
+}
+
+// Workers waiting for capacity that doesn't come must not keep the process from exiting.
+TEST(worker_pool, drain_gives_up_at_its_timeout) {
+    auto [drained, stats] = drain_deep_queue(false, 20, std::chrono::milliseconds(500),
+                                             std::chrono::milliseconds(50));
+    EXPECT_FALSE(drained);
+    EXPECT_EQ(stats.processed, 20u);
+    EXPECT_GT(stats.publish_tasks_dropped, 0u);
+    EXPECT_EQ(stats.published + stats.publish_tasks_dropped, 20u);
+    EXPECT_EQ(stats.publish_inflight, 0u);
+}
+
+TEST(worker_pool, drain_without_start_or_after_stop_returns_at_once) {
+    asio::io_context ioc(1);
+    auto cfg = worker_config();
+    sidecar::attribute_schema schema(cfg.attributes);
+    sidecar::subscription_manager subscriptions(cfg.attributes, cfg.output_prefix, worker_log());
+    auto conn = std::make_shared<sidecar_test::fake_connection>();
+    sidecar::worker_pool pool(ioc, cfg, schema, subscriptions, conn, worker_log());
+    EXPECT_TRUE(sidecar_test::run_to_completion<bool>(ioc, pool.drain(std::chrono::seconds(1))));
+    pool.start();
+    pool.stop();
+    EXPECT_TRUE(sidecar_test::run_to_completion<bool>(ioc, pool.drain(std::chrono::seconds(1))));
 }

@@ -1,10 +1,14 @@
 #include "subscription_manager.hpp"
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
+#include <spdlog/sinks/base_sink.h>
 #include <spdlog/sinks/null_sink.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <future>
+#include <mutex>
 #include <thread>
 
 namespace {
@@ -683,4 +687,73 @@ TEST(subscription_manager, run_engine_maintenance_reindexes_when_due) {
     EXPECT_EQ(mgr.run_engine_maintenance(), 1u);
     EXPECT_EQ(mgr.run_engine_maintenance(), 0u); // no longer due
     EXPECT_EQ(mismatches, 0);
+}
+
+namespace {
+
+class callback_sink : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    std::function<void()> on_log;
+
+protected:
+    void sink_it_(const spdlog::details::log_msg&) override { if (on_log) on_log(); }
+    void flush_() override {}
+};
+
+} // namespace
+
+// A slow log sink (a full stderr pipe) must not stall matching, so no call may log while holding
+// the engine lock. The sink checks by reading from another thread during each log call.
+TEST(subscription_manager, never_logs_while_holding_the_engine_lock) {
+    auto sink = std::make_shared<callback_sink>();
+    auto log = std::make_shared<spdlog::logger>("test", sink);
+    log->set_level(spdlog::level::debug);
+    sidecar::subscription_manager mgr(sample_attributes(), "out", log, sidecar::engine_type::pstree);
+
+    std::vector<std::future<void>> readers; // a blocked one finishes once the lock is released
+    int logged = 0;
+    int blocked = 0;
+    sink->on_log = [&] {
+        ++logged;
+        readers.push_back(std::async(std::launch::async, [&mgr] { (void)mgr.acquire_tree(); }));
+        if (readers.back().wait_for(std::chrono::seconds(1)) != std::future_status::ready) ++blocked;
+    };
+    auto expect_unlocked_log = [&](const char* what, auto&& call) {
+        logged = blocked = 0;
+        call();
+        EXPECT_GT(logged, 0) << what;
+        EXPECT_EQ(blocked, 0) << what;
+    };
+
+    uint64_t a = 0, b = 0;
+    expect_unlocked_log("new", [&] { a = mgr.subscribe("temperature > 1.0", "c1"); });
+    expect_unlocked_log("reused", [&] { EXPECT_EQ(mgr.subscribe("temperature > 1.0", "c2"), a); });
+    expect_unlocked_log("still active", [&] {
+        EXPECT_EQ(mgr.remove_lease(a, "c1"), sidecar::lease_removal::still_active);
+    });
+    expect_unlocked_log("fully removed", [&] {
+        EXPECT_EQ(mgr.remove_lease(a, "c2"), sidecar::lease_removal::fully_removed);
+    });
+    b = mgr.subscribe("temperature > 2.0", "c1");
+    expect_unlocked_log("batch", [&] {
+        const std::vector<sidecar::lease_ref> refs{{b, "c1"}};
+        EXPECT_EQ(mgr.remove_lease_batch(refs).at(0), sidecar::lease_removal::fully_removed);
+    });
+    b = mgr.subscribe("temperature > 3.0", "c1");
+    expect_unlocked_log("forced", [&] { EXPECT_TRUE(mgr.remove_subscription(b)); });
+
+    mgr.subscribe("location = \"lab\" and temperature > 99.0", "c1");
+    mgr.subscribe("temperature > 50.0", "c1");
+    bool due = false;
+    for (int i = 0; i < 200000 && !due; ++i) {
+        auto guard = mgr.acquire_tree();
+        auto e = guard->make_event();
+        e->with_float("temperature", (i % 1000) / 10.0);
+        e->with_string("location", i % 2 ? "lab" : "field");
+        (void)guard->search(*e);
+        due = guard->maintenance_due();
+    }
+    ASSERT_TRUE(due);
+    expect_unlocked_log("maintenance", [&] { mgr.run_engine_maintenance(); });
+    sink->on_log = nullptr;
 }

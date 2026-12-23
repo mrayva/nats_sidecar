@@ -5,6 +5,7 @@ import json
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import time
@@ -230,6 +231,82 @@ def check_bad_command_lines(sidecar_bin: Path, config: Path) -> None:
             raise AssertionError(f"{args}: status {done.returncode}\n{done.stdout}{done.stderr}")
 
 
+def check_shutdown_publishes_the_queue(nats_server: Path, sidecar_bin: Path) -> None:
+    """SIGTERM with a deep input queue must still publish every match of every received message."""
+    messages, rows = 300, 5000
+    port = free_port()
+    with tempfile.TemporaryDirectory(prefix="nats-sidecar-shutdown-") as temp:
+        server_log = Path(temp) / "nats-server.log"
+        sidecar_log = Path(temp) / "sidecar.log"
+        config = Path(temp) / "config.yaml"
+        # One worker and a small publish limit, so the queue outlives the signal and overruns it.
+        config.write_text(
+            "input_subjects: [in]\ninput_columnar: true\noutput_prefix: out\nformat: msgpack\n"
+            "worker_threads: 1\npublish_max_inflight: 64\n"
+            "attributes: [{name: v, type: integer}]\n"
+        )
+        server = None
+        sidecar = None
+        clients = []
+        try:
+            with server_log.open("w") as output:
+                server = subprocess.Popen([str(nats_server), "-js", "-a", "127.0.0.1", "-p", str(port),
+                                           "-sd", str(Path(temp) / "store")],
+                                          stdout=output, stderr=subprocess.STDOUT)
+            wait_for_log(server, server_log, "Server is ready")
+            with sidecar_log.open("w") as output:
+                sidecar = subprocess.Popen([str(sidecar_bin), "-c", str(config), "-p", str(port)],
+                                           stdout=output, stderr=subprocess.STDOUT)
+            wait_for_log(sidecar, sidecar_log, "Sidecar engine started")
+            client = NatsClient("127.0.0.1", port)
+            clients.append(client)
+            listener = NatsClient("127.0.0.1", port)
+            clients.append(listener)
+            topic = client.request("sidecar.subscribe",
+                                   {"expression": "v > 10", "client_id": "shutdown"})["topic"]
+            listener.subscribe_raw(topic)
+            listener._send(b"PING\r\n")
+            listener._wait_for_pong()  # the server has the subscription
+
+            # {"v": [1, 1, ..., 42]}: one matching row per message.
+            batch = b"\x81\xa1v\xdc" + struct.pack(">H", rows) + b"\x01" * (rows - 1) + b"\x2a"
+            for _ in range(messages):
+                client.publish("in", batch)
+            deadline = time.monotonic() + 30
+            while True:
+                stats = client.request("sidecar.stats", {})
+                if stats["received"] >= messages:
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"sidecar did not receive every message: {stats}")
+            # Drops while running are the publish limit doing its job; none may be added at shutdown.
+            expected = messages - stats["publish_tasks_dropped"]
+            sidecar.send_signal(signal.SIGTERM)
+            returncode = sidecar.wait(timeout=60)
+
+            delivered = 0
+            # The sidecar has exited, so everything it published is already at the server.
+            deadline = time.monotonic() + 10
+            try:
+                while delivered < expected and time.monotonic() < deadline:
+                    if listener.read_message(2) is not None:  # None: a PING, or a timeout
+                        delivered += 1
+            except OSError:
+                pass  # the stream can't be read again after a timeout
+            if returncode != 0 or delivered != expected:
+                raise AssertionError(
+                    f"status {returncode}, {delivered} of {expected} matches delivered "
+                    f"({stats['queue_depth']} were queued at SIGTERM):\n{sidecar_log.read_text()}")
+        finally:
+            for c in clients:
+                c.close()
+            if sidecar is not None and sidecar.poll() is None:
+                sidecar.kill()
+                sidecar.wait(timeout=5)
+            if server is not None:
+                stop_process(server, "nats-server")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nats-server", required=True, type=Path)
@@ -239,6 +316,7 @@ def main() -> None:
 
     check_bad_command_lines(args.sidecar, args.config)
     check_refused_startup_exits_nonzero(args.nats_server, args.sidecar, args.config)
+    check_shutdown_publishes_the_queue(args.nats_server, args.sidecar)
 
     port = free_port()
     server = None
