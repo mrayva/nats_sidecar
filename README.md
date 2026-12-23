@@ -1,13 +1,13 @@
 # nats_sidecar
 
-Content-based filtering sidecar for NATS. Receives binary-encoded messages on a NATS subject, evaluates them against boolean expression subscriptions using [a-tree](https://github.com/mrayva/a-tree) or [be-tree](https://github.com/mrayva/be-tree) (selectable per deployment, see `--engine` below), and fans out matching messages to per-subscription output topics.
+Content-based filtering sidecar for NATS. Receives binary-encoded messages on a NATS subject, evaluates them against boolean expression subscriptions using [pstree](https://github.com/mrayva/pstree) (the default), [a-tree](https://github.com/mrayva/a-tree) or [be-tree](https://github.com/mrayva/be-tree) (selectable per deployment, see `--engine` below), and fans out matching messages to per-subscription output topics.
 
 ## Features
 
 - Boolean expression subscriptions (e.g. `temperature > 30.0 AND location = "warehouse"`)
-- Two selectable matching engines (a-tree, be-tree) sharing the same expression syntax
+- Three selectable matching engines (pstree, a-tree, be-tree) sharing the same expression syntax
 - Supports MessagePack, CBOR, FlexBuffers, Zera, Ion, BSON, and BEVE binary formats, plus read-only Apache Arrow columnar input (see "Arrow columnar input" below)
-- Multi-threaded worker pool for parallel message processing with RCU snapshot-based lock-free reads
+- Multi-threaded worker pool for parallel message processing; workers match concurrently under a shared lock
 - Soft-state leases via NATS KV with automatic TTL-based cleanup
 - Expression deduplication across clients
 - Schema generators for automatic attribute discovery (CLI from sample files, SQL from PostgreSQL tables)
